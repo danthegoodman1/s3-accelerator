@@ -87,3 +87,15 @@ fn a_gateway_reads_a_key_it_wrote_around_its_home_from_s3() {
     assert_eq!(body.len(), 120);
     assert_eq!(sim.summary().origin_requests - before, 1);
 }
+
+#[test]
+fn a_read_started_in_the_write_tick_sees_the_create() {
+    let mut sim = Simulator::new(1, options());
+    let key = key("same-tick");
+    let missing = sim.start(Request::head(key.clone()));
+    sim.write_at_once(0, &key, 120).unwrap();
+    let later = sim.start(Request::head(key.clone()));
+    sim.finish(missing).unwrap();
+    let (head, _) = sim.finish(later).unwrap();
+    assert_eq!((head.status, head.content_length), (200, 120));
+}

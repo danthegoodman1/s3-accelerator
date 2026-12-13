@@ -7,6 +7,7 @@ Runs the cluster on EC2 hosts with local NVMe, in front of a real S3 bucket, and
 - `loadtest` (Python 3.11+, standard library only) drives everything over SSH.
 - `crates/load` builds `s3-accelerator-load`, which seeds the dataset, runs a step from one client host, and writes the report.
 - `plans/` holds the plans: `smoke.toml` checks every part in 12 minutes, `full.toml` characterizes the cluster in 2 hours, and `soak.toml` runs 4 hours of mixed traffic with rolling restarts. `rate.toml` measures request rate with small and 4 KiB reads, best with `nodes_per_host` of 4 to 8; `bandwidth.toml` drives large hits to the nodes' line rate, for nodes such as `m8idn.32xlarge` (`-var node_type=m8idn.32xlarge -var node_count=2 -var client_type=c6in.16xlarge -var client_count=5`); `profile.toml` holds load steady for `perf`. All four read `full.toml`'s dataset.
+- [`latency.toml`](plans/latency.toml) measures time to first byte for the smoke dataset with full body verification. It reads the large keys twice with four connections and the small keys once before timing the hits. It measures short reads both alone and alongside 256 MiB transfers. The mixed step reports each class separately.
 - `settings.toml` sets the topology, TLS and cache.
 
 ## What you need
@@ -43,6 +44,24 @@ loadtest/loadtest ssh client-0 -L 9090:localhost:9090 -N
 ```
 
 Finish with `terraform destroy` in `loadtest/terraform`.
+
+## Measure warm reads
+
+For the [single-node EC2 results](../BENCHMARKS.md#warm-reads-on-ec2), set Terraform’s `node_count = 1`, `standby_count = 0`, `client_count = 1`, `node_type = "i4i.32xlarge"` and `client_type = "c6in.32xlarge"`. Set `cache_gib = 64` in [settings.toml](settings.toml) and keep the default sidecar gateway and plaintext transport. After `loadtest/loadtest up`, seed the fresh cluster and run the fills and timed reads.
+
+```console
+loadtest/loadtest seed loadtest/plans/latency.toml
+loadtest/loadtest run loadtest/plans/smoke.toml --steps fill-small,fill-large
+loadtest/loadtest run loadtest/plans/latency.toml
+```
+
+Finish with `terraform destroy` in `loadtest/terraform`.
+
+The fill budget can run out during the first two passes. The latency plan reads the large keys twice more at low concurrency to give those blocks another chance at admission. It also reads the small keys again. After a restart, first-use checksum checks can add latency even at 100% block hits.
+
+For each timed step, check that every request succeeded, the node made zero S3 reads, `s3accel_node_verified_blocks_total` stayed flat and the cache disks read zero sectors. The report flags checksum work under **Recovery checks**. Check network allowance counters and five-second network samples alongside p50 and p99. Report steps with different network rates or recovery work separately.
+
+The plan uses closed-loop connections. To measure a fixed offered load, set `rate` on `hits-large` in GETs per second per client host. At `rate = 30`, one host offers 7.5 GiB/s. The timer then starts when each request is due, so it includes timer rounding and any wait for a connection. Keep those results separate from closed-loop timings.
 
 ## What each command does
 

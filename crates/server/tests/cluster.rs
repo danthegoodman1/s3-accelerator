@@ -504,7 +504,7 @@ async fn a_read_after_a_write_through_the_gateway_sees_the_write() {
 /// queue. Only node 0 polls the queue, and the key's home is node 1, so
 /// node 0 passes the event on; the home drops the old version, and the
 /// next read returns the new one. An event for the version the cache
-/// holds changes nothing, so the read after it costs no S3 request.
+/// holds still requires one HEAD to pick up new headers.
 #[tokio::test(flavor = "current_thread")]
 async fn an_event_from_the_queue_reaches_the_home() {
     LocalSet::new()
@@ -563,7 +563,7 @@ async fn an_event_from_the_queue_reaches_the_home() {
                 .expect("a node deletes the message");
             let read = send(port, "GET", &path, "", &[], Vec::new()).await;
             assert_eq!(read, (200, changed));
-            assert_eq!(origin.requests.get(), before);
+            assert_eq!(origin.requests.get(), before + 1);
         })
         .await;
 }
@@ -755,6 +755,86 @@ async fn a_purge_reaches_a_node_that_was_down() {
             tokio::time::sleep(Duration::from_millis(1_500)).await;
             let read = cluster.get(&name).await;
             assert!(read == (200, changed), "{}", read.0);
+        })
+        .await;
+}
+
+/// A node restarts on a new port while both original members still own
+/// their placements. An answer from the other member updates every loop.
+#[tokio::test(flavor = "current_thread")]
+async fn gateways_follow_a_new_port_without_a_ring_change() {
+    LocalSet::new()
+        .run_until(async {
+            let (origin_port, origin) = start_origin().await;
+            let gossip = GOSSIP.replace("down_grace_ms = 1000", "down_grace_ms = 60000");
+            let mut cluster =
+                Cluster::with_nodes(&data_dir(), origin_port, CLUSTER_CACHE, 2, &gossip, &[]);
+            let seed = cluster.start(0).await;
+            let old = cluster.start(1).await;
+            let _gateway = cluster.start_gateway().await;
+            let peers = Peers::new(
+                [(NodeId(0), format!("127.0.0.1:{}", cluster.node_port))].into(),
+                "cluster-secret".into(),
+                None,
+                Default::default(),
+            );
+            let advertised = async |port: u16| {
+                for _ in 0..100 {
+                    let response = peers.exchange(NodeId(0), &NodeRequest::Ring).await.unwrap();
+                    let NodeAnswer::Ring {
+                        ring, addresses, ..
+                    } = response.answer
+                    else {
+                        panic!()
+                    };
+                    let route = &addresses[&NodeId(1)];
+                    if route.run > 0 && route.address == format!("127.0.0.1:{port}") {
+                        return ring;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("seed never learned port {port}");
+            };
+            let before = advertised(cluster.nodes[1].0).await;
+            let home_key = |id: u64, suffix: &str| {
+                (0..)
+                    .map(|i| format!("{suffix}-{i}"))
+                    .find(|name| {
+                        let key = ObjectKey {
+                            bucket: "bucket".into(),
+                            key: name.clone(),
+                        };
+                        before.owner(Placement::Home(&key).hash()) == Some(NodeId(id))
+                    })
+                    .unwrap()
+            };
+            assert_eq!(cluster.get(&home_key(0, "initial")).await.0, 200);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(old);
+            let (port, config) = &mut cluster.nodes[1];
+            let next = common::port();
+            let changed = std::fs::read_to_string(&*config)
+                .unwrap()
+                .replace(&format!("127.0.0.1:{port}"), &format!("127.0.0.1:{next}"));
+            std::fs::write(config, changed).unwrap();
+            *port = next;
+            let _new = cluster.start(1).await;
+            assert_eq!(advertised(next).await, before);
+            assert_eq!(cluster.get(&home_key(0, "discover")).await.0, 200);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Only the new endpoint can serve these fresh keys.
+            drop(seed);
+            // Keep one connection open per gateway event loop.
+            let clients = std::array::from_fn::<_, 4, _>(|_| Pinned::new(cluster.gateway_port));
+            for (i, client) in clients.iter().enumerate() {
+                let key = home_key(1, &format!("after-{i}"));
+                let path = format!("/bucket/{key}");
+                let body = origin.object(&path);
+                assert!(
+                    client.send("GET", &path, vec![]).await == (200, body),
+                    "{key}"
+                );
+            }
         })
         .await;
 }

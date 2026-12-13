@@ -19,6 +19,29 @@ const OBJECT_SIZE: usize = 3 * 65536;
 const HEADER_SIZE: u64 = 4096;
 const MIN_SLOT: u64 = 4096;
 
+/// Returning a cold write after the client received the last bytes must
+/// not charge it to hits. Likewise, count a sendfile that returns late.
+#[test]
+fn hit_windows_count_sends_by_entry_time() {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("resumed.trace");
+    std::fs::write(
+        &path,
+        concat!(
+            "81 1.999 sendto(7, \"data\", 53, 0, NULL, 0 <unfinished ...>\n",
+            "81 2.001 <... sendto resumed>) = 53\n",
+            "81 2.999 sendfile(7, 3, [0], 8192 <unfinished ...>\n",
+            "81 3.001 <... sendfile resumed>) = 8192\n",
+        ),
+    )
+    .unwrap();
+    let calls = read_trace(&path, 2.0, 3.0);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "sendfile");
+    assert_eq!(calls[0].result, 8192);
+}
+
 /// Reads each object twice through a node and a gateway, each a separate
 /// traced process. The second reads are hits: their bytes must leave the
 /// node through `sendfile` from the slab file, and no call of the node's
@@ -50,6 +73,7 @@ async fn hits_leave_by_sendfile_and_splice() {
             for (key, body) in keys.iter().zip(&bodies) {
                 assert!(cluster.get(key).await == (200, body.clone()), "{key}");
             }
+            common::wait_recorded(&dir.join("disk-0/slots"), keys.len()*3).await;
             let hits_from = now();
             for (key, body) in keys.iter().zip(&bodies) {
                 assert!(cluster.get(key).await == (200, body.clone()), "{key}");
@@ -253,66 +277,64 @@ async fn a_purge_syncs_its_erased_bytes_before_it_confirms() {
         .await;
 }
 
-/// A hit whose bytes the page cache holds goes out with `sendfile` from
-/// the node's event loop, which it then never blocks; once the pages are
-/// gone, the same hit's `sendfile` runs on a worker, which may wait on
-/// the drive.
+/// Cached bytes can leave from the event loop. Only the first 8 KiB
+/// of a large hit do. Dropping the pages moves every byte to workers.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cached_hit_is_sent_from_the_event_loop() {
     LocalSet::new()
         .run_until(async {
-            let (origin_port, origin) = start_origin().await;
-            origin.size.set(OBJECT_SIZE);
-            let dir = data_dir();
-            let cluster = Cluster::new(&dir, origin_port, "block_size = 65536");
-            let node = Process::traced(&cluster.node, &dir.join("node.trace"), "sendfile");
-            common::listening(cluster.node_port).await;
-            let _gateway = cluster.start_gateway().await;
-            let body = origin.object("/bucket/k");
-            assert!(cluster.get("k").await == (200, body.clone()));
-            // The blocks are stored, and their pages stay cached.
-            let slots = dir.join("disk-0/slots");
-            for tries in 0.. {
-                assert!(tries < 500, "the blocks were never recorded");
-                if recorded(&slots) == 3 {
-                    break;
+            for (size, block, inline) in [
+                (OBJECT_SIZE, 65536, OBJECT_SIZE),
+                ((2 << 20) + 37, 1 << 20, 8192),
+            ] {
+                let (origin_port, origin) = start_origin().await;
+                origin.size.set(size);
+                let dir = data_dir();
+                let cache = format!("block_size = {block}\nextents = 8");
+                let cluster = Cluster::new(&dir, origin_port, &cache);
+                let node = Process::traced(&cluster.node, &dir.join("node.trace"), "sendfile");
+                common::listening(cluster.node_port).await;
+                let _gateway = cluster.start_gateway().await;
+                let body = origin.object("/bucket/k");
+                assert!(cluster.get("k").await == (200, body.clone()));
+                common::wait_recorded(&dir.join("disk-0/slots"), 3).await;
+                let cached = now();
+                assert!(cluster.get("k").await == (200, body.clone()));
+                let dropped = now();
+                // The kernel keeps pages something still holds, so the drop
+                // repeats until none of the slab file's pages are cached.
+                let slabs = std::fs::File::open(dir.join("disk-0/slabs")).unwrap();
+                let mut tries = 0;
+                while cached_pages(&slabs) > 0 {
+                    tries += 1;
+                    assert!(tries < 200, "the slab file's pages stay cached");
+                    rustix::fs::fadvise(&slabs, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            let cached = now();
-            assert!(cluster.get("k").await == (200, body.clone()));
-            let dropped = now();
-            // The kernel keeps pages something still holds, so the drop
-            // repeats until none of the slab file's pages are cached.
-            let slabs = std::fs::File::open(dir.join("disk-0/slabs")).unwrap();
-            let mut tries = 0;
-            while cached_pages(&slabs) > 0 {
-                tries += 1;
-                assert!(tries < 200, "the slab file's pages stay cached");
-                rustix::fs::fadvise(&slabs, 0, None, rustix::fs::Advice::DontNeed).unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            assert!(cluster.get("k").await == (200, body));
-            let event_loop = node.server_pid();
-            node.stop();
+                assert!(cluster.get("k").await == (200, body));
+                let event_loop = node.server_pid();
+                node.stop();
 
-            let threads = |from: f64, until: f64| -> Vec<bool> {
-                read_trace(&dir.join("node.trace"), from, until)
-                    .iter()
-                    .filter(|call| call.name == "sendfile" && call.result > 0)
-                    .map(|call| call.thread == event_loop)
-                    .collect()
-            };
-            let hit = threads(cached, dropped);
-            assert!(
-                !hit.is_empty() && hit.iter().all(|&on_loop| on_loop),
-                "{hit:?}"
-            );
-            let uncached = threads(dropped, f64::MAX);
-            assert!(
-                !uncached.is_empty() && uncached.iter().all(|&on_loop| !on_loop),
-                "{uncached:?}"
-            );
+                let check = |from: f64, until: f64, inline: usize| {
+                    let mut sent = 0;
+                    for call in read_trace(&dir.join("node.trace"), from, until) {
+                        if call.name == "sendfile" && call.result > 0 {
+                            assert_eq!(
+                                call.thread == event_loop,
+                                sent < inline,
+                                "at offset {sent}"
+                            );
+                            sent += call.result as usize;
+                            if call.thread == event_loop {
+                                assert!(sent <= inline);
+                            }
+                        }
+                    }
+                    assert_eq!(sent, size);
+                };
+                check(cached, dropped, inline);
+                check(dropped, f64::MAX, 0);
+            }
         })
         .await;
 }

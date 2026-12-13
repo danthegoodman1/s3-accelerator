@@ -11,7 +11,6 @@
 //! recovered block's first read checks its bytes against the recorded
 //! checksum; a block that fails is dropped and read again from S3.
 
-use crate::Time;
 use crate::doorkeeper::Doorkeeper;
 use crate::formats::Format;
 use crate::layout::Layout;
@@ -21,6 +20,7 @@ use crate::s3::{
     preconditions,
 };
 use crate::store::{BlockKey, BlockState, ClassUsage, Location, Store, StoreConfig, VersionId};
+use crate::{Time, Validated};
 use std::collections::{BTreeMap, BTreeSet};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -58,6 +58,9 @@ pub enum Read {
         /// metadata and blocks alone: the gateway's way out of a read that
         /// keeps finding the object changed.
         direct: bool,
+        /// A single-node gateway can accept this many initial bytes of
+        /// a large GET with the metadata. Zero asks for metadata alone.
+        first_part: u64,
     },
     /// Bytes of one version, sent to the node that owns them.
     Range(RangeRead),
@@ -96,7 +99,7 @@ pub enum Freshness {
     /// Objects never change once written, so metadata never expires.
     Immutable,
     /// Metadata older than this many milliseconds is revalidated with
-    /// `If-None-Match` before it is used.
+    /// an unconditional HEAD before it is used.
     Ttl(u64),
 }
 
@@ -116,6 +119,8 @@ pub struct Config {
     pub store: StoreConfig,
     /// Reads the doorkeeper remembers.
     pub doorkeeper_window: u64,
+    /// Maximum known body served directly, and first-fetch planning window.
+    pub read_ahead: u64,
     /// Bytes of stored blocks that may be filling at once.
     pub fill_budget: u64,
     /// Objects whose metadata the home keeps; the least recently used goes first.
@@ -299,6 +304,12 @@ pub enum Action {
         version: VersionId,
         parts: Vec<(Location, u64, u64)>,
     },
+    /// Replace a slot record with a durable erase obligation. A reader
+    /// may still hold its bytes until the matching Erase.
+    Retire {
+        location: Location,
+        record: SlotRecord,
+    },
     /// Erase the `len` bytes of the slot at `location`, whose block a
     /// purge dropped.
     Erase { location: Location, len: u64 },
@@ -307,7 +318,11 @@ pub enum Action {
     SavePurge { key: ObjectKey, nodes: Vec<NodeId> },
     /// Tell `node` to purge `key`, with `on_purge` and `passed_on` set, and
     /// call `on_purge_confirmed` once it confirms.
-    PassPurge { node: NodeId, key: ObjectKey },
+    PassPurge {
+        node: NodeId,
+        key: ObjectKey,
+        generation: u64,
+    },
 }
 
 /// S3's event that `key` changed to `etag`, as a node passes it to the
@@ -439,6 +454,19 @@ pub struct StoredBlock {
     pub len: u64,
 }
 
+struct Change {
+    at: Time,
+    /// First origin request that could have been sent after this change.
+    next: OriginRequestId,
+}
+
+struct PendingPurge {
+    nodes: BTreeSet<NodeId>,
+    again: Time,
+    // Local to the coordinator run. Replies belong to the issuing task.
+    generation: u64,
+}
+
 pub struct Node {
     id: NodeId,
     /// The latest time an input carried.
@@ -451,7 +479,9 @@ pub struct Node {
     /// Changes this node learned of lately, from a gateway's write, S3's
     /// answer or S3's event: metadata validated before one, a previous
     /// home's or S3's, is stale.
-    written: BTreeMap<ObjectKey, Time>,
+    written: BTreeMap<ObjectKey, Change>,
+    /// Exactly one timestamp per retained change, ordered for expiry.
+    changed_at: BTreeSet<(Time, ObjectKey)>,
     /// When this node restarted, if it ran before: it forgot the changes
     /// it had learned of, so a previous home's metadata validated before
     /// then may be stale.
@@ -472,7 +502,8 @@ pub struct Node {
     spots: BTreeMap<VersionId, Vec<BlockKey>>,
     /// Purges this node coordinates: the nodes yet to confirm each, and
     /// when to tell them again.
-    purges: BTreeMap<ObjectKey, (BTreeSet<NodeId>, Time)>,
+    purges: BTreeMap<ObjectKey, PendingPurge>,
+    next_purge: u64,
     config: Config,
     objects: BTreeMap<ObjectKey, Object>,
     /// Known objects by when they were last used, oldest first.
@@ -503,6 +534,8 @@ pub struct Node {
     /// version and span. Requests queued behind the fetch may read the
     /// body only then, since it streams through.
     arriving: Option<(OriginRequestId, VersionId, u64, u64)>,
+    /// Only live streaming GETs with complete blocks left to consider.
+    streams: BTreeMap<OriginRequestId, Admission>,
     /// Hashes of keys whose blocks the node recovered at startup and whose
     /// metadata it has not fetched since.
     recovered: BTreeSet<u64>,
@@ -529,7 +562,7 @@ enum Object {
     Known {
         meta: Meta,
         /// When the request that confirmed the metadata was sent.
-        validated: Time,
+        validated: Validated,
         revalidation: Option<(OriginRequestId, Vec<GatewayRequestId>)>,
         /// Its place in `recency`.
         used: u64,
@@ -573,6 +606,15 @@ struct Version {
     /// Its key and ETag, once a read names it: a version recovered from
     /// the slot table is known only by its hash until then.
     name: Option<(ObjectKey, ETag)>,
+}
+
+struct Admission {
+    key: ObjectKey,
+    etag: ETag,
+    size: u64,
+    first: u64,
+    last: u64,
+    next: u64,
 }
 
 struct OriginRequest {
@@ -649,6 +691,8 @@ enum Purpose {
 struct Waiting {
     read: Read,
     arrived: Time,
+    /// Requests numbered below this had already left when this read arrived.
+    next_origin: OriginRequestId,
     /// Set once the metadata is known and the body planned.
     plan: Option<Plan>,
 }
@@ -681,6 +725,11 @@ struct Holds {
 
 impl Node {
     pub fn new(id: NodeId, ring: Ring, config: Config) -> Node {
+        let store = Store::new(config.store);
+        Self::with_store(id, ring, config, store)
+    }
+
+    fn with_store(id: NodeId, ring: Ring, config: Config, store: Store) -> Node {
         assert!(
             config.layout.block_size() <= config.store.max_slot,
             "blocks of {} bytes exceed the largest slot",
@@ -694,6 +743,7 @@ impl Node {
             previous: None,
             unreachable: BTreeSet::new(),
             written: BTreeMap::new(),
+            changed_at: BTreeSet::new(),
             restarted: None,
             events: BTreeMap::new(),
             read_counts: BTreeMap::new(),
@@ -703,7 +753,8 @@ impl Node {
             inspected: BTreeSet::new(),
             spots: BTreeMap::new(),
             purges: BTreeMap::new(),
-            store: Store::new(config.store),
+            next_purge: 1,
+            store,
             doorkeeper: Doorkeeper::new(config.doorkeeper_window),
             config,
             objects: BTreeMap::new(),
@@ -720,6 +771,7 @@ impl Node {
             awaiting_writes: BTreeMap::new(),
             unwritten: BTreeSet::new(),
             arriving: None,
+            streams: BTreeMap::new(),
             recovered: BTreeSet::new(),
             verifying: BTreeMap::new(),
             filling_bytes: 0,
@@ -744,57 +796,64 @@ impl Node {
         metadata: impl IntoIterator<Item = (ObjectKey, Option<Meta>)>,
         purges: impl IntoIterator<Item = (ObjectKey, Vec<NodeId>)>,
     ) -> Node {
-        let mut node = Node::new(id, ring, config);
+        let block_size = config.layout.block_size();
+        let mut replay = Store::replay(config.store);
+        let mut clears = Vec::new();
+        for Recovered {
+            location,
+            record,
+            checksum,
+            trusted,
+        } in records
+        {
+            let block = BlockKey {
+                version: record.version,
+                index: record.index,
+            };
+            let hash = block_hash(record.version, block_size, record.index);
+            let verify = (!trusted).then_some(checksum);
+            if record.len > block_size
+                || !replay.restore(block, location, record.len, hash, record.placement, verify)
+            {
+                clears.push(Action::Clear { location });
+            }
+        }
+        let mut node = Self::with_store(id, ring, config, replay.finish());
+        for (block, _) in node.store.blocks() {
+            node.versions
+                .entry(block.version)
+                .or_insert(Version {
+                    refs: 0,
+                    name: None,
+                })
+                .refs += 1;
+            node.recovered.insert(block.version.key);
+        }
         // The last record of each purge holds the nodes it still waits on;
         // the first tick tells them again.
         for (key, nodes) in purges {
             match nodes.is_empty() {
                 true => node.purges.remove(&key),
-                false => node
-                    .purges
-                    .insert(key, (nodes.into_iter().collect(), Time::default())),
+                false => node.purges.insert(
+                    key,
+                    PendingPurge {
+                        nodes: nodes.into_iter().collect(),
+                        again: Time::default(),
+                        generation: 0,
+                    },
+                ),
             };
         }
         for (key, meta) in metadata {
             node.saved_entries += 1;
             match meta {
-                Some(meta) => node.keep(key, meta, Time::default()),
+                Some(meta) => node.keep(key, meta, Validated::at(Time::default(), 0)),
                 None => {
                     node.forget(&key);
                 }
             }
         }
-        let block_size = node.config.layout.block_size();
-        for recovered in records {
-            let Recovered {
-                location,
-                record,
-                checksum,
-                trusted,
-            } = recovered;
-            let version = record.version;
-            node.versions.entry(version).or_insert(Version {
-                refs: 0,
-                name: None,
-            });
-            let block = BlockKey {
-                version,
-                index: record.index,
-            };
-            let hash = block_hash(version, block_size, record.index);
-            let verify = (!trusted).then_some(checksum);
-            let restored = record.len <= block_size
-                && node
-                    .store
-                    .restore(block, location, record.len, hash, record.placement, verify);
-            if restored {
-                node.refer(version);
-                node.recovered.insert(version.key);
-            } else {
-                node.forget_if_unused(version);
-                node.actions.push(Action::Clear { location });
-            }
-        }
+        node.actions.extend(clears);
         node
     }
 
@@ -826,7 +885,9 @@ impl Node {
     pub fn stored_blocks(&self) -> impl Iterator<Item = StoredBlock> {
         self.store
             .blocks()
-            .filter(|(_, entry)| entry.state == BlockState::Ready && entry.verify.is_none())
+            .filter(|(_, entry)| {
+                !entry.purged() && entry.state == BlockState::Ready && entry.verify.is_none()
+            })
             .map(|(block, entry)| StoredBlock {
                 version: block.version,
                 index: block.index,
@@ -840,7 +901,7 @@ impl Node {
     pub fn stored_block_at(&self, location: Location) -> Option<StoredBlock> {
         let block = self.store.block_at(location)?;
         let entry = self.store.get(&block)?;
-        if entry.state != BlockState::Ready || entry.verify.is_some() {
+        if entry.purged() || entry.state != BlockState::Ready || entry.verify.is_some() {
             return None;
         }
         Some(StoredBlock {
@@ -928,7 +989,10 @@ impl Node {
                 self.fetch(purpose, request);
             }
             Read::Object {
-                mut request, stale, ..
+                mut request,
+                stale,
+                first_part,
+                ..
             } => {
                 request.range = request.range.filter(|range| range.is_valid());
                 let waiting = Waiting {
@@ -936,8 +1000,10 @@ impl Node {
                         request,
                         stale,
                         direct: false,
+                        first_part,
                     },
                     arrived: now,
+                    next_origin: OriginRequestId(self.next_origin),
                     plan: None,
                 };
                 self.waiting.insert(id, waiting);
@@ -964,9 +1030,10 @@ impl Node {
             let block = BlockKey { version, index };
             match self.store.get(&block) {
                 Some(entry)
-                    if (entry.state == BlockState::Ready && entry.verify.is_none())
-                        || (self.readable.contains(&entry.location)
-                            && !self.unwritten.contains(&block)) =>
+                    if !entry.purged()
+                        && ((entry.state == BlockState::Ready && entry.verify.is_none())
+                            || (self.readable.contains(&entry.location)
+                                && !self.unwritten.contains(&block))) =>
                 {
                     blocks.push((block, entry.location, layout.block_span(range.size, index)));
                 }
@@ -1057,6 +1124,7 @@ impl Node {
         let waiting = Waiting {
             read: Read::Range(range.clone()),
             arrived: now,
+            next_origin: OriginRequestId(self.next_origin),
             plan: None,
         };
         self.waiting.insert(id, waiting);
@@ -1213,18 +1281,18 @@ impl Node {
         let (key, etag, size) = (key.clone(), etag.clone(), *size);
         let current =
             head.status == 200 && head.etag.as_ref() == Some(&etag) && head.content_length == size;
-        if current && self.is_home(&key) {
-            let unchanged = self
-                .written
-                .get(&key)
-                .is_none_or(|changed| *changed <= sent);
-            if unchanged && !self.objects.contains_key(&key) {
+        let unchanged = self
+            .written
+            .get(&key)
+            .is_none_or(|changed| changed.next <= check);
+        if current && unchanged && self.is_home(&key) {
+            if !self.objects.contains_key(&key) {
                 let meta = Meta {
                     etag: etag.clone(),
                     size,
                     headers: head.headers.clone(),
                 };
-                self.know(key.clone(), meta, sent);
+                self.know(key.clone(), meta, Validated::at(sent, 0));
             }
             // The version stays while the loop runs, though a reservation
             // may evict its other blocks.
@@ -1348,6 +1416,29 @@ impl Node {
     pub fn on_purge(&mut self, now: Time, key: &ObjectKey, passed_on: bool) {
         self.now = self.now.max(now);
         self.stats.purges += 1;
+        self.streams.retain(|_, stream| &stream.key != key);
+        // An upload awaiting validation must not repopulate a purged key.
+        let checks: Vec<_> = self
+            .origins
+            .iter()
+            .filter_map(|(&id, request)| {
+                let Purpose::WarmCheck { kept } = request.purpose else {
+                    return None;
+                };
+                let Purpose::Kept { key: uploaded, .. } = &self.origins[&kept].purpose else {
+                    return None;
+                };
+                (uploaded == key).then_some(id)
+            })
+            .collect();
+        for origin in checks {
+            self.actions.push(Action::Cancel { origin });
+            self.origins
+                .get_mut(&origin)
+                .expect("pending check")
+                .cancelled = true;
+            self.on_origin_failed(now, origin);
+        }
         self.invalidate(now, key);
         let versions: Vec<VersionId> = self
             .versions
@@ -1355,16 +1446,32 @@ impl Node {
             .map(|(&version, _)| version)
             .collect();
         for version in versions {
+            // Existing readers keep their origin handles. Later readers
+            // cannot join those bodies, even for the same ETag.
+            let first = BlockKey { version, index: 0 };
+            let last = BlockKey {
+                version,
+                index: u64::MAX,
+            };
+            let pending: Vec<_> = self
+                .in_flight
+                .range(first..=last)
+                .map(|(&block, _)| block)
+                .collect();
+            for block in pending {
+                self.in_flight.remove(&block);
+            }
             for block in self.store.blocks_of(version) {
                 let Some(entry) = self.store.get(&block) else {
                     continue;
                 };
-                // The record goes now, so the purge is durable once the
-                // table is, even for a block that is still being read.
-                if entry.state == BlockState::Ready {
-                    let location = entry.location;
-                    self.actions.push(Action::Clear { location });
+                if entry.purged() {
+                    continue;
                 }
+                self.actions.push(Action::Retire {
+                    location: entry.location,
+                    record: self.slot_record(block),
+                });
                 self.store.purge(block);
                 self.drop_purged(block);
             }
@@ -1373,7 +1480,7 @@ impl Node {
             return;
         }
         let previous = self.previous.iter().flat_map(|(ring, _)| ring.members());
-        let nodes: BTreeSet<NodeId> = self
+        let mut nodes: BTreeSet<NodeId> = self
             .ring
             .members()
             .iter()
@@ -1384,23 +1491,42 @@ impl Node {
         if nodes.is_empty() {
             return;
         }
-        let saved = nodes.iter().copied().collect();
+        // Nodes outside both rings still owe their previous purge.
+        if let Some(old) = self.purges.remove(key) {
+            nodes.extend(old.nodes);
+        }
         self.actions.push(Action::SavePurge {
             key: key.clone(),
-            nodes: saved,
+            nodes: nodes.iter().copied().collect(),
         });
-        self.pass_purge(key, &nodes);
         let again = Time(now.0 + self.purge_retry());
-        self.purges.insert(key.clone(), (nodes, again));
+        let generation = self.next_purge;
+        self.next_purge += 1;
+        self.purges.insert(
+            key.clone(),
+            PendingPurge {
+                nodes,
+                again,
+                generation,
+            },
+        );
+        self.pass_purge(key);
     }
 
     /// `node` confirmed it purged `key`, durably.
-    pub fn on_purge_confirmed(&mut self, now: Time, key: &ObjectKey, node: NodeId) {
+    pub fn on_purge_confirmed(
+        &mut self,
+        now: Time,
+        key: &ObjectKey,
+        node: NodeId,
+        generation: u64,
+    ) {
         self.now = self.now.max(now);
-        let Some((nodes, _)) = self.purges.get_mut(key) else {
+        let Some(pending) = self.purges.get_mut(key) else {
             return;
         };
-        if !nodes.remove(&node) {
+        let nodes = &mut pending.nodes;
+        if generation != pending.generation || !nodes.remove(&node) {
             return;
         }
         let saved = nodes.iter().copied().collect();
@@ -1417,7 +1543,7 @@ impl Node {
     pub fn pending_purges(&self) -> Vec<(ObjectKey, Vec<NodeId>)> {
         self.purges
             .iter()
-            .map(|(key, (nodes, _))| (key.clone(), nodes.iter().copied().collect()))
+            .map(|(key, pending)| (key.clone(), pending.nodes.iter().copied().collect()))
             .collect()
     }
 
@@ -1425,23 +1551,16 @@ impl Node {
     /// have yet to confirm, every few peer timeouts. A node out of every
     /// ring waits until it is back, with the blocks it kept.
     fn tick_purges(&mut self, now: Time) {
-        let due: Vec<(ObjectKey, BTreeSet<NodeId>)> = self
+        let due: Vec<_> = self
             .purges
             .iter()
-            .filter(|(_, (_, again))| *again <= now)
-            .map(|(key, (nodes, _))| {
-                let nodes = nodes
-                    .iter()
-                    .copied()
-                    .filter(|&node| self.in_rings(node))
-                    .collect();
-                (key.clone(), nodes)
-            })
+            .filter(|(_, p)| p.again <= now)
+            .map(|(key, _)| key.clone())
             .collect();
         let again = Time(now.0 + self.purge_retry());
-        for (key, nodes) in due {
-            self.purges.get_mut(&key).expect("due purge").1 = again;
-            self.pass_purge(&key, &nodes);
+        for key in due {
+            self.purges.get_mut(&key).expect("due purge").again = again;
+            self.pass_purge(&key);
         }
     }
 
@@ -1455,10 +1574,16 @@ impl Node {
             .any(|member| member.id == node)
     }
 
-    fn pass_purge(&mut self, key: &ObjectKey, nodes: &BTreeSet<NodeId>) {
-        for &node in nodes {
-            let key = key.clone();
-            self.actions.push(Action::PassPurge { node, key });
+    fn pass_purge(&mut self, key: &ObjectKey) {
+        let pending = &self.purges[key];
+        for &node in &pending.nodes {
+            if self.in_rings(node) {
+                self.actions.push(Action::PassPurge {
+                    node,
+                    key: key.clone(),
+                    generation: pending.generation,
+                });
+            }
         }
     }
 
@@ -1476,11 +1601,20 @@ impl Node {
         if !entry.purged() || entry.state != BlockState::Ready || entry.pinned() {
             return;
         }
-        let (location, len) = (entry.location, self.config.store.slot_size(entry.len));
-        self.store.remove(block);
-        self.stats.purged_blocks += 1;
-        self.actions.push(Action::Erase { location, len });
+        self.remove_slot(block);
         self.unref(block.version);
+    }
+
+    fn remove_slot(&mut self, block: BlockKey) {
+        let entry = self.store.get(&block).expect("removed slot exists");
+        if entry.purged() {
+            self.stats.purged_blocks += 1;
+            self.actions.push(Action::Erase {
+                location: entry.location,
+                len: self.config.store.slot_size(entry.len),
+            });
+        }
+        self.store.remove(block);
     }
 
     /// Unpins a block, and frees it if a purge waited for it.
@@ -1488,7 +1622,7 @@ impl Node {
         self.store.unpin(block);
         let pinned = self.store.get(&block).is_some_and(|entry| entry.pinned());
         if !pinned && self.unwritten.remove(&block) {
-            self.store.remove(block);
+            self.remove_slot(block);
             self.unref(block.version);
             return;
         }
@@ -1511,13 +1645,18 @@ impl Node {
             .collect()
     }
 
-    /// S3 says `key` holds `etag`, or nothing for `None`. Metadata of that
-    /// version stands; any other goes, as after a write.
+    /// An event may name the current ETag even though the headers changed.
     fn change_to(&mut self, now: Time, key: &ObjectKey, etag: Option<&ETag>) {
         if let (Some(etag), Some(Object::Known { meta, .. })) = (etag, self.objects.get(key))
             && meta.etag == *etag
         {
-            return;
+            if self.policy(&key.bucket).freshness == Freshness::Immutable {
+                return;
+            }
+            // As after recovery, fetch only the headers if we have bytes.
+            if self.holds_blocks_of(key) {
+                self.recovered.insert(VersionId::key_hash(key));
+            }
         }
         self.invalidate(now, key);
     }
@@ -1582,8 +1721,8 @@ impl Node {
             Read::Range(range) if range.first <= range.last && range.last < range.size => {
                 let layout = self.config.layout;
                 layout
-                    .blocks_covering(range.first, range.last)
-                    .map(|index| layout.placement(&range.key, range.size, index).hash())
+                    .runs(&range.key, range.size, range.first, range.last)
+                    .map(|(placement, _, _)| placement.hash())
                     .collect()
             }
             _ => BTreeSet::new(),
@@ -1749,7 +1888,7 @@ impl Node {
         };
         self.previous = Some((previous, until));
         self.unreachable.clear();
-        self.store.clear_disowned();
+        self.store.begin_resize();
         // An event under way is done once the new ring's home hears too.
         let events: Vec<EventId> = self.events.keys().copied().collect();
         for event in events {
@@ -1767,6 +1906,7 @@ impl Node {
         }
         let until = Time(self.now.0 + self.config.fallback_window);
         self.previous = Some((before, until));
+        self.store.begin_resize();
         self.unreachable.clear();
     }
 
@@ -1775,10 +1915,39 @@ impl Node {
     /// stale. A change is kept while either may still arrive: through the
     /// fallback window, and while an S3 request sent before it may answer.
     fn changed(&mut self, key: &ObjectKey) {
-        let kept = self.config.fallback_window.max(self.config.origin_timeout);
+        // A write burst can exceed the tick budget. Pay for at most one
+        // expired entry per insert too, so the backlog cannot grow.
+        self.expire_changes(1);
+        let change = Change {
+            at: self.now,
+            next: OriginRequestId(self.next_origin),
+        };
+        if let Some(old) = self.written.insert(key.clone(), change) {
+            self.changed_at.remove(&(old.at, key.clone()));
+        }
+        self.changed_at.insert((self.now, key.clone()));
+    }
+
+    /// Expiration is amortized across ticks. Retaining a marker longer
+    /// than its horizon is conservative, forgetting one early is unsafe.
+    fn expire_changes(&mut self, limit: usize) {
+        let kept = self
+            .config
+            .fallback_window
+            .max(self.config.origin_timeout)
+            .max(self.config.peer_timeout);
         let horizon = self.now.0.saturating_sub(kept);
-        self.written.retain(|_, written| written.0 >= horizon);
-        self.written.insert(key.clone(), self.now);
+        for _ in 0..limit {
+            if self
+                .changed_at
+                .first()
+                .is_none_or(|(at, _)| at.0 >= horizon)
+            {
+                break;
+            }
+            let (_, key) = self.changed_at.pop_first().expect("expired key");
+            self.written.remove(&key);
+        }
     }
 
     /// The node that owned `placement` before the last ring change, while
@@ -1808,11 +1977,13 @@ impl Node {
             .is_some_and(|(_, until)| *until <= self.now)
         {
             self.previous = None;
-            // Blocks placed elsewhere now go before any this node owns.
-            let (ring, id) = (&self.ring, self.id);
-            self.store
-                .disown(|placement| ring.owner(placement) == Some(id));
         }
+        self.expire_changes(1024);
+        let (ring, id) = (&self.ring, self.id);
+        self.store
+            .check_ownership(1024, self.previous.is_none(), |placement| {
+                ring.owner(placement) == Some(id)
+            });
         self.tick_purges(now);
         let expired: Vec<OriginRequestId> = self
             .origins
@@ -1874,7 +2045,6 @@ impl Node {
         }
         if self.in_flight.get(&block) == Some(&origin) {
             self.in_flight.remove(&block);
-            self.unref(block.version);
         }
         self.stop_reading(origin);
         for waiter in self.awaiting_writes.remove(&location).unwrap_or_default() {
@@ -1916,7 +2086,7 @@ impl Node {
             let Some(entry) = self.store.get(&block) else {
                 return;
             };
-            if entry.state != BlockState::Ready || entry.verify.is_some() {
+            if entry.purged() || entry.state != BlockState::Ready || entry.verify.is_some() {
                 return;
             }
             let span = layout.block_span(size, index);
@@ -2006,7 +2176,8 @@ impl Node {
             .iter()
             .take_while(|&&index| {
                 let block = BlockKey { version, index };
-                (self.store.get(&block).is_none() || self.unwritten.contains(&block))
+                (self.store.get(&block).is_none_or(|entry| entry.purged())
+                    || self.unwritten.contains(&block))
                     && !self.in_flight.contains_key(&block)
                     && layout.placement(key, size, index).hash() == placement
             })
@@ -2041,7 +2212,7 @@ impl Node {
                 self.unwritten.insert(block);
             }
             false => {
-                self.store.remove(block);
+                self.remove_slot(block);
                 self.unref(block.version);
             }
         }
@@ -2050,7 +2221,6 @@ impl Node {
         // Later reads fill the block again instead of reading this body.
         if self.in_flight.get(&block) == Some(&origin) {
             self.in_flight.remove(&block);
-            self.unref(block.version);
         }
         self.stop_reading(origin);
         let now = self.now;
@@ -2089,10 +2259,12 @@ impl Node {
             .collect();
         // A purged block goes as its last reader lets go, which may be one
         // of the plans just abandoned.
-        if self.store.get(&block).is_some() {
-            self.store.remove(block);
+        if let Some(entry) = self.store.get(&block) {
+            if !entry.purged() {
+                self.actions.push(Action::Clear { location });
+            }
+            self.remove_slot(block);
             self.stats.corrupt_dropped += 1;
-            self.actions.push(Action::Clear { location });
             self.unref(block.version);
         }
         for waiter in waiters {
@@ -2164,7 +2336,7 @@ impl Node {
                 let fresh = !reported_stale
                     && match freshness {
                         Freshness::Immutable => true,
-                        Freshness::Ttl(ttl) => validated.0 + ttl >= arrived.0,
+                        Freshness::Ttl(ttl) => validated.age(arrived) <= ttl,
                     };
                 if fresh {
                     let meta = meta.clone();
@@ -2174,10 +2346,9 @@ impl Node {
                 } else if let Some((_, waiting)) = revalidation {
                     waiting.push(id);
                 } else {
-                    let request = Request {
-                        if_none_match: Some(meta.etag.clone()),
-                        ..Request::head(key.clone())
-                    };
+                    // ETags identify the bytes. A metadata-only overwrite
+                    // can match the old tag and still change every header.
+                    let request = Request::head(key.clone());
                     let purpose = Purpose::Revalidate {
                         key: key.clone(),
                         sent: now,
@@ -2325,16 +2496,16 @@ impl Node {
             }
         };
         let usable = meta.filter(|_| !superseded).and_then(|meta| {
-            let validated = Time(sent.0.saturating_sub(meta.age));
+            let validated = Validated::at(sent, meta.age);
             let written = self
                 .written
                 .get(&key)
-                .is_some_and(|&written| written >= validated);
+                .is_some_and(|written| Validated::at(written.at, 0) >= validated);
             // Validated before a restart, which forgot the changes this
             // node had learned of.
             let forgotten = self
                 .restarted
-                .is_some_and(|restarted| sent.0 < restarted.0 + meta.age);
+                .is_some_and(|restarted| validated < Validated::at(restarted, 0));
             (!written && !forgotten).then_some((meta, validated))
         });
         let Some((meta, validated)) = usable else {
@@ -2400,11 +2571,11 @@ impl Node {
                 // before the write, so the fetch still answers it: fetching
                 // again could starve it while writes keep coming.
                 Some(meta) if superseded => {
-                    let shared = shared(&meta, sent, now);
+                    let shared = shared(&meta, Validated::at(sent, 0), now);
                     self.plan(request, &key, &meta, shared);
                 }
                 Some(meta) => {
-                    self.know(key, meta, sent);
+                    self.know(key, meta, Validated::at(sent, 0));
                     self.serve(now, request);
                 }
                 None => {
@@ -2413,10 +2584,10 @@ impl Node {
                     self.respond_from(origin, request, head, Vec::new(), Holds::default(), None);
                 }
             }
-            return self.resume(now, origin, waiters, sent, &head, has_meta);
+            return self.resume(now, origin, waiters, &head, has_meta);
         }
         if let Some(meta) = meta.as_ref().filter(|_| !superseded) {
-            self.know(key.clone(), meta.clone(), sent);
+            self.know(key.clone(), meta.clone(), Validated::at(sent, 0));
         }
         let Read::Object {
             request: client, ..
@@ -2434,7 +2605,7 @@ impl Node {
         let known = meta
             .as_ref()
             .filter(|_| !superseded)
-            .map(|meta| shared(meta, sent, now));
+            .map(|meta| shared(meta, Validated::at(sent, 0), now));
         match answer {
             Some(head) => self.respond(request, head, Vec::new(), Holds::default(), known),
             None => {
@@ -2461,7 +2632,15 @@ impl Node {
             && self.origins[&origin].method == Method::Get
             && let Some((first, last)) = body_span(&head, meta.size)
         {
-            self.store_first_fetch(origin, &key, &meta, first, last);
+            let stream = Admission {
+                key: key.clone(),
+                etag: meta.etag.clone(),
+                size: meta.size,
+                first,
+                last,
+                next: first,
+            };
+            self.admit_batch(origin, stream);
             let version = VersionId::of(&key, &meta.etag);
             self.arriving = Some((origin, version, first, last));
             // A read of a format's spot that stored none of its blocks
@@ -2476,12 +2655,12 @@ impl Node {
                 self.unref(version);
             }
         }
-        self.resume(now, origin, waiters, sent, &head, has_meta);
+        self.resume(now, origin, waiters, &head, has_meta);
         self.arriving = None;
     }
 
-    /// Serves the requests that waited on first fetch `origin`, sent at
-    /// `sent`. A 404 or a 5xx without metadata answers those that arrived
+    /// Serves the requests that waited on first fetch `origin`.
+    /// A 404 or a 5xx without metadata answers those that arrived
     /// before the fetch left, since S3 checked after they did; the rest
     /// start over.
     fn resume(
@@ -2489,14 +2668,13 @@ impl Node {
         now: Time,
         origin: OriginRequestId,
         waiters: Vec<GatewayRequestId>,
-        sent: Time,
         head: &ResponseHead,
         known: bool,
     ) {
         let shared_answer = !known && (head.status == 404 || head.status >= 500);
         for waiter in waiters {
-            let arrived = self.waiting.get(&waiter).map(|waiting| waiting.arrived);
-            if shared_answer && arrived.is_some_and(|arrived| arrived <= sent) {
+            let waiting = self.waiting.get(&waiter);
+            if shared_answer && waiting.is_some_and(|w| w.next_origin <= origin) {
                 self.waiting.remove(&waiter);
                 let head = ResponseHead::status(head.status);
                 self.respond_from(origin, waiter, head, Vec::new(), Holds::default(), None);
@@ -2506,38 +2684,64 @@ impl Node {
         }
     }
 
-    /// Stores the whole blocks in a first fetch's body that the admission
-    /// policy accepts.
-    fn store_first_fetch(
-        &mut self,
-        origin: OriginRequestId,
-        key: &ObjectKey,
-        meta: &Meta,
-        first: u64,
-        last: u64,
-    ) {
-        let version = self.version(key, &meta.etag);
-        // Admitting a block may evict another of this version, which must
-        // not take the version with it.
-        self.refer(version);
+    /// Byte offset relative to the body at which the driver should ask for
+    /// the next batch of writes, before consuming a frame covering it.
+    pub fn next_admission(&self, origin: OriginRequestId) -> Option<u64> {
+        self.streams.get(&origin).map(|s| s.next - s.first)
+    }
+
+    /// The driver has reached the next admission boundary. A purge or the
+    /// last reader leaving discards the cursor along with the body.
+    pub fn on_stream_progress(&mut self, origin: OriginRequestId) {
+        if let Some(stream) = self.streams.remove(&origin) {
+            self.admit_batch(origin, stream);
+        }
+    }
+
+    /// Schedule only complete blocks. End batches on block boundaries so
+    /// an unaligned range and a frame straddling a boundary lose no bytes.
+    fn admit_batch(&mut self, origin: OriginRequestId, mut stream: Admission) {
         let layout = self.config.layout;
-        for index in layout.blocks_covering(first, last) {
-            let span = layout.block_span(meta.size, index);
-            let block = BlockKey { version, index };
-            if span.start < first
-                || span.end > last + 1
-                || self.store.get(&block).is_some()
-                || self.in_flight.contains_key(&block)
-            {
+        let blocks = (self.config.read_ahead / layout.block_size()).clamp(1, 64);
+        let limit = (stream.next / layout.block_size() + blocks)
+            .saturating_mul(layout.block_size())
+            .min(stream.last + 1);
+        let version = self.version(&stream.key, &stream.etag);
+        self.refer(version);
+        for (placement, start, last) in
+            layout.runs(&stream.key, stream.size, stream.next, limit - 1)
+        {
+            let placement = placement.hash();
+            if !self.owns(placement) {
                 continue;
             }
-            // The body streams, so later readers wait for the block's write
-            // and read its slot instead of joining the body.
-            if let Some(location) = self.admit(key, meta.size, block, false, true) {
-                self.write(location, origin, span.start - first, span.end - span.start);
+            for index in layout.blocks_covering(start, last) {
+                let span = layout.block_span(stream.size, index);
+                let block = BlockKey { version, index };
+                if span.start < stream.first
+                    || span.end > stream.last + 1
+                    || self.store.get(&block).is_some()
+                    || self.in_flight.contains_key(&block)
+                {
+                    continue;
+                }
+                if let Some(location) =
+                    self.admit_owned(&stream.key, stream.size, block, placement, false, true)
+                {
+                    self.write(
+                        location,
+                        origin,
+                        span.start - stream.first,
+                        span.end - span.start,
+                    );
+                }
             }
         }
         self.unref(version);
+        if limit <= stream.last {
+            stream.next = limit;
+            self.streams.insert(origin, stream);
+        }
     }
 
     fn revalidated(
@@ -2562,10 +2766,9 @@ impl Node {
         }
         let (_, waiters) = revalidation.take().expect("a revalidation was pending");
         match (head.status, metadata(&head)) {
-            (304, _) => *validated = sent,
             (200, Some(fresh)) => {
                 *meta = fresh;
-                *validated = sent;
+                *validated = Validated::at(sent, 0);
             }
             // S3 failed, or the node could not ask it: the metadata stays
             // as it was, and the reads waiting on it get the failure, as a
@@ -2603,11 +2806,42 @@ impl Node {
             Answer::Body { head, first, last } => (head, first, last),
         };
         let layout = self.config.layout;
-        let beyond_home = layout
-            .runs(key, meta.size, first, last)
-            .iter()
-            .any(|(placement, _, _)| self.ring.owner(placement.hash()) != Some(self.id));
+        // Waiters may share an already streaming GET without planning
+        // any fills. All other large bodies need the gateway's window.
+        let joining = self.joining(VersionId::of(key, &meta.etag), first, last);
+        let beyond_home = joining.is_none()
+            && (last - first >= self.config.read_ahead.max(1)
+                || layout
+                    .runs(key, meta.size, first, last)
+                    .any(|(placement, _, _)| self.ring.owner(placement.hash()) != Some(self.id)));
         if beyond_home {
+            // On one member, the first range belongs here. A gateway
+            // that reserved space for it can avoid a second round trip.
+            if let Read::Object { first_part, .. } = self.waiting[&id].read
+                && first_part > 0
+                && first_part <= (self.config.read_ahead / 2).max(1)
+                && request.range.is_none()
+                && self.ring.members().len() == 1
+            {
+                let last = first_part - 1;
+                let head = ResponseHead {
+                    status: 206,
+                    content_length: first_part,
+                    content_range: Some(ContentRange {
+                        first: 0,
+                        last,
+                        size: meta.size,
+                    }),
+                    ..head
+                };
+                let body = BodyPlan {
+                    head,
+                    meta: Some(shared),
+                    first: 0,
+                    last,
+                };
+                return self.plan_body(id, key, &meta.etag, meta.size, body);
+            }
             self.waiting.remove(&id);
             let hot = self.hints.remove(&id).unwrap_or_default();
             self.actions.push(Action::Metadata {
@@ -2624,6 +2858,11 @@ impl Node {
             last,
         };
         self.plan_body(id, key, &meta.etag.clone(), meta.size, body);
+    }
+
+    fn joining(&self, version: VersionId, first: u64, last: u64) -> Option<(OriginRequestId, u64)> {
+        let (origin, arriving, start, end) = self.arriving?;
+        (arriving == version && start <= first && last <= end).then_some((origin, start))
     }
 
     /// Plans the body of bytes `first..=last` of a version: stored blocks,
@@ -2648,11 +2887,7 @@ impl Node {
         let mut holds = Holds::default();
         // A request queued behind a first fetch reads its body while the
         // body arrives, if the body holds every byte it asks for.
-        if let Some((origin, arriving, start, end)) = self.arriving
-            && arriving == version
-            && start <= first
-            && last <= end
-        {
+        if let Some((origin, start)) = self.joining(version, first, last) {
             body.push(Segment::Origin {
                 origin,
                 offset: first - start,
@@ -2679,6 +2914,7 @@ impl Node {
             let stored = self
                 .store
                 .get(&block)
+                .filter(|entry| !entry.purged())
                 .map(|entry| (entry.location, entry.state, entry.verify.is_some()));
             let in_flight = self.in_flight.get(&block).copied();
             // A stored block is read from its slot once it is ready, or,
@@ -2870,7 +3106,7 @@ impl Node {
         }
         for (block, _) in stored {
             let len = self.store.get(&block).expect("stored block reserved").len;
-            self.store.remove(block);
+            self.remove_slot(block);
             self.stats.unfilled_blocks += 1;
             self.filling_bytes -= len;
             self.unref(block.version);
@@ -2887,8 +3123,8 @@ impl Node {
         for block in blocks {
             if self.in_flight.get(&block) == Some(&origin) {
                 self.in_flight.remove(&block);
-                self.unref(block.version);
             }
+            self.unref(block.version);
         }
         if changed {
             self.changed(&key);
@@ -2941,7 +3177,7 @@ impl Node {
                         kept.push((block, location));
                     } else {
                         let len = self.store.get(&block).expect("stored block reserved").len;
-                        self.store.remove(block);
+                        self.remove_slot(block);
                         self.stats.unfilled_blocks += 1;
                         self.filling_bytes -= len;
                         self.unref(block.version);
@@ -3272,12 +3508,13 @@ impl Node {
         if !request.answered || request.readers > 0 {
             return;
         }
+        self.streams.remove(&origin);
         let request = self.origins.remove(&origin).expect("released body exists");
         for block in request.blocks {
             if self.in_flight.get(&block) == Some(&origin) {
                 self.in_flight.remove(&block);
-                self.unref(block.version);
             }
+            self.unref(block.version);
         }
         if !request.cancelled {
             self.actions.push(Action::Release { origin });
@@ -3286,6 +3523,8 @@ impl Node {
 
     fn track_in_flight(&mut self, block: BlockKey, origin: OriginRequestId) {
         self.in_flight.insert(block, origin);
+        // The request owns the reference until it drops its block list.
+        // A purge can detach the lookup before the response arrives.
         self.refer(block.version);
         let request = self.origins.get_mut(&origin).expect("tracked body exists");
         request.blocks.push(block);
@@ -3306,10 +3545,31 @@ impl Node {
     ) -> Option<Location> {
         let layout = self.config.layout;
         let placement = layout.placement(key, size, block.index).hash();
-        let owns = self.ring.owner(placement) == Some(self.id) || self.leased(placement);
+        if !self.owns(placement) {
+            return None;
+        }
+        self.admit_owned(key, size, block, placement, skip_doorkeeper, missed)
+    }
+
+    fn owns(&self, placement: PlacementHash) -> bool {
+        self.ring.owner(placement) == Some(self.id) || self.leased(placement)
+    }
+
+    fn admit_owned(
+        &mut self,
+        key: &ObjectKey,
+        size: u64,
+        block: BlockKey,
+        placement: PlacementHash,
+        skip_doorkeeper: bool,
+        missed: bool,
+    ) -> Option<Location> {
+        let layout = self.config.layout;
         // A block whose failed write reads still hold keeps its entry until
         // they let go, so this fetch serves without storing it.
-        if !owns || self.unwritten.contains(&block) {
+        if self.unwritten.contains(&block)
+            || self.store.get(&block).is_some_and(|entry| entry.purged())
+        {
             return None;
         }
         let hash = block_hash(block.version, layout.block_size(), block.index);
@@ -3330,6 +3590,13 @@ impl Node {
         if self.filling_bytes + len > self.config.fill_budget {
             self.stats.refused_budget += counted;
             return None;
+        }
+        // A busy full cache can finish a long pass faster than ticks
+        // alone. Admission never waits for an unbounded ownership scan.
+        if self.previous.is_none() {
+            let (ring, id) = (&self.ring, self.id);
+            self.store
+                .check_ownership(8, true, |p| ring.owner(p) == Some(id));
         }
         let location = self.store.reserve(block, len, hash, placement);
         // The new block refers to its version before evictions may drop
@@ -3428,7 +3695,7 @@ impl Node {
 
     /// Keeps metadata the home just validated, and saves it if its bucket
     /// is immutable.
-    fn know(&mut self, key: ObjectKey, meta: Meta, validated: Time) {
+    fn know(&mut self, key: ObjectKey, meta: Meta, validated: Validated) {
         self.keep(key.clone(), meta.clone(), validated);
         if self.policy(&key.bucket).freshness == Freshness::Immutable {
             self.save(Action::Remember { key, meta });
@@ -3462,7 +3729,7 @@ impl Node {
 
     /// Keeps metadata in place of any the key had, then drops the least
     /// recently used past capacity.
-    fn keep(&mut self, key: ObjectKey, meta: Meta, validated: Time) {
+    fn keep(&mut self, key: ObjectKey, meta: Meta, validated: Validated) {
         self.forget(&key);
         let used = self.next_use;
         self.next_use += 1;
@@ -3529,12 +3796,12 @@ struct BodyPlan {
 }
 
 /// Metadata as a home shares it with gateways.
-fn shared(meta: &Meta, validated: Time, now: Time) -> ObjectMeta {
+fn shared(meta: &Meta, validated: Validated, now: Time) -> ObjectMeta {
     ObjectMeta {
         etag: meta.etag.clone(),
         size: meta.size,
         headers: meta.headers.clone(),
-        age: now.0.saturating_sub(validated.0),
+        age: validated.age(now),
     }
 }
 
@@ -3593,6 +3860,7 @@ mod tests {
                 max_slot: 64,
             },
             doorkeeper_window: 16,
+            read_ahead: 256,
             fill_budget: 1_024,
             metadata_capacity,
             origin_timeout: 1_000,
@@ -3620,6 +3888,157 @@ mod tests {
             size: 10,
             headers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_later_read_never_inherits_an_earlier_error_in_the_same_millisecond() {
+        for status in [404, 503] {
+            let ring = Ring::new(
+                1,
+                vec![Member {
+                    id: NodeId(0),
+                    weight: NonZeroU32::MIN,
+                }],
+            );
+            let mut node = Node::new(NodeId(0), ring, config(1));
+            let read = Read::Object {
+                request: Request::head(key("k")),
+                stale: None,
+                direct: false,
+                first_part: 0,
+            };
+            node.on_request(Time(10), GatewayRequestId(1), read.clone());
+            node.drain();
+            node.on_write(Time(10), &key("k"));
+            node.on_request(Time(10), GatewayRequestId(2), read);
+            node.on_origin_response(Time(11), OriginRequestId(0), ResponseHead::status(status));
+            let actions = node.drain();
+            assert!(actions.iter().any(|a| matches!(a, Action::Fetch { .. })));
+            assert!(!actions.iter().any(|a| matches!(
+                a,
+                Action::Respond {
+                    request: GatewayRequestId(2),
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
+    fn a_home_requires_an_offer_that_fits_before_returning_a_prefix() {
+        let member = Member {
+            id: NodeId(0),
+            weight: NonZeroU32::MIN,
+        };
+        let mut node = Node::new(NodeId(0), Ring::new(1, vec![member]), config(1));
+        let large = Meta {
+            size: 1024,
+            ..meta("known")
+        };
+        node.know(key("k"), large, Validated::at(Time(0), 0));
+        node.drain();
+        for first_part in [0, 129, 1024] {
+            node.on_request(
+                Time(1),
+                GatewayRequestId(first_part),
+                Read::Object {
+                    request: Request::get(key("k")),
+                    direct: false,
+                    stale: None,
+                    first_part,
+                },
+            );
+            assert!(matches!(node.drain().as_slice(), [Action::Metadata { .. }]));
+        }
+    }
+
+    #[test]
+    fn a_first_fetch_admits_in_batches_and_a_purge_stops_it() {
+        let mut config = config(16);
+        config.default_policy.admit_on_first_read = true;
+        config.read_ahead = 128;
+        let member = Member {
+            id: NodeId(0),
+            weight: NonZeroU32::MIN,
+        };
+        let mut node = Node::new(NodeId(0), Ring::new(1, vec![member]), config);
+        let read = || Read::Object {
+            request: Request::get(key("stream")),
+            direct: false,
+            first_part: 0,
+            stale: None,
+        };
+        node.on_request(Time(0), GatewayRequestId(1), read());
+        node.on_request(Time(0), GatewayRequestId(2), read());
+        let origin = OriginRequestId(0);
+        node.drain();
+        let head = ResponseHead {
+            content_length: 1024,
+            etag: Some(meta("v").etag),
+            ..ResponseHead::status(200)
+        };
+        node.on_origin_response(Time(1), origin, head);
+        let writes = |actions: &[Action]| {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Write { offset, .. } => Some(*offset),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = node.drain();
+        assert_eq!(
+            first
+                .iter()
+                .filter(|a| matches!(a, Action::Respond { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(writes(&first), [0, 64]);
+        assert_eq!(node.next_admission(origin), Some(128));
+        node.on_stream_progress(origin);
+        assert_eq!(writes(&node.drain()), [128, 192]);
+        // A new gateway without metadata must plan this known body in
+        // windows even on a one-member ring.
+        node.on_request(Time(2), GatewayRequestId(3), read());
+        assert!(matches!(node.drain().as_slice(), [Action::Metadata { .. }]));
+        node.on_purge(Time(3), &key("stream"), false);
+        assert_eq!(node.next_admission(origin), None);
+        node.on_stream_progress(origin);
+        assert!(writes(&node.drain()).is_empty());
+    }
+
+    #[test]
+    fn write_markers_keep_only_the_latest_deadline_and_expire_in_batches() {
+        let mut config = config(16);
+        config.fallback_window = 2;
+        config.origin_timeout = 5;
+        config.peer_timeout = 10;
+        let ring = Ring::new(
+            1,
+            vec![Member {
+                id: NodeId(0),
+                weight: NonZeroU32::MIN,
+            }],
+        );
+        let mut node = Node::new(NodeId(0), ring, config);
+        for index in 0..2048 {
+            node.on_write(Time(1), &key(&index.to_string()));
+        }
+        for time in 2..=9 {
+            node.on_write(Time(time), &key("0"));
+        }
+        assert_eq!(node.changed_at.len(), 2048);
+        node.on_tick(Time(11));
+        assert_eq!(node.written.len(), 2048);
+        node.on_tick(Time(12));
+        assert_eq!(node.written.len(), 1024);
+        node.on_tick(Time(13));
+        assert_eq!(node.written.len(), 1);
+        assert_eq!(node.written[&key("0")].at, Time(9));
+        node.on_tick(Time(20));
+        assert!(node.written.is_empty() && node.changed_at.is_empty());
     }
 
     /// A warm check that went out before a write through the home, and
@@ -3656,7 +4075,7 @@ mod tests {
             .expect("a check");
         // Another write through the home, then a change to another key
         // long after the fallback window.
-        node.on_write(Time(10), &key("k"));
+        node.on_write(Time(0), &key("k"));
         node.on_write(Time(500), &key("other"));
         node.drain();
         let head = ResponseHead {
@@ -3672,6 +4091,7 @@ mod tests {
             request: Request::get(key("k")),
             stale: None,
             direct: false,
+            first_part: 0,
         };
         node.on_request(Time(700), GatewayRequestId(1), read);
         let fetches = node.drain().into_iter().any(
@@ -3705,6 +4125,7 @@ mod tests {
             request: Request::get(key("k")),
             stale: None,
             direct: false,
+            first_part: 0,
         };
         let etag = ETag("\"v1\"".into());
         node.on_request(Time(0), GatewayRequestId(1), read());
@@ -3807,6 +4228,7 @@ mod tests {
                 request: Request::head(key.clone()),
                 stale: None,
                 direct: false,
+                first_part: 0,
             };
             node.on_request(Time(150), GatewayRequestId(1), read);
             let asked = node.drain().into_iter().find_map(|action| match action {
@@ -3832,6 +4254,94 @@ mod tests {
         assert!(asks(60));
         // Validated at 140, since the restart: the metadata answers.
         assert!(!asks(10));
+    }
+
+    #[test]
+    fn an_old_confirmation_cannot_finish_a_new_purge() {
+        let members = [0, 1].map(|id| Member {
+            id: NodeId(id),
+            weight: NonZeroU32::MIN,
+        });
+        let mut node = Node::new(NodeId(0), Ring::new(1, members.into()), config(4));
+        for time in [1, 2] {
+            node.on_purge(Time(time), &key("k"), false);
+            assert!(
+                node.drain().iter().any(
+                    |a| matches!(a, Action::PassPurge { generation, .. } if *generation == time)
+                )
+            );
+        }
+        node.on_purge_confirmed(Time(3), &key("k"), NodeId(1), 1);
+        assert_eq!(node.pending_purges(), [(key("k"), vec![NodeId(1)])]);
+        node.on_purge_confirmed(Time(4), &key("k"), NodeId(1), 2);
+        assert!(node.pending_purges().is_empty());
+    }
+
+    #[test]
+    fn a_retired_slot_cannot_gain_another_reader() {
+        let ring = Ring::new(
+            1,
+            vec![Member {
+                id: NodeId(0),
+                weight: NonZeroU32::MIN,
+            }],
+        );
+        let location = Location {
+            extent: 0,
+            offset: 0,
+        };
+        let range = RangeRead {
+            key: key("k"),
+            etag: meta("v").etag,
+            size: 64,
+            first: 0,
+            last: 63,
+        };
+        let record = SlotRecord {
+            version: VersionId::of(&range.key, &range.etag),
+            index: 0,
+            len: 64,
+            placement: Placement::Home(&range.key).hash(),
+        };
+        let mut node = Node::recover(
+            NodeId(0),
+            ring,
+            config(4),
+            [Recovered {
+                location,
+                record,
+                checksum: 0,
+                trusted: true,
+            }],
+            [],
+            [],
+        );
+        node.on_request(Time(1), GatewayRequestId(1), Read::Range(range.clone()));
+        node.drain();
+        node.on_purge(Time(2), &range.key, true);
+        assert!(
+            node.drain()
+                .iter()
+                .any(|a| matches!(a, Action::Retire { .. }))
+        );
+        node.on_request(Time(3), GatewayRequestId(2), Read::Stored(range.clone()));
+        assert!(
+            node.drain()
+                .iter()
+                .any(|a| matches!(a, Action::Respond { head, .. } if head.status == 404))
+        );
+        node.on_request(Time(3), GatewayRequestId(3), Read::Range(range));
+        assert!(
+            node.drain()
+                .iter()
+                .any(|a| matches!(a, Action::Fetch { .. }))
+        );
+        node.on_sent(GatewayRequestId(1));
+        assert!(
+            node.drain()
+                .iter()
+                .any(|a| matches!(a, Action::Erase { .. }))
+        );
     }
 
     /// A coordinator tells the nodes of its rings of a purge again until
@@ -3861,7 +4371,7 @@ mod tests {
         let mut node = Node::new(NodeId(0), ring(&[0, 1, 2]), config(4));
         node.on_purge(Time(1), &key("k"), false);
         assert_eq!(told(&mut node), [1, 2]);
-        node.on_purge_confirmed(Time(2), &key("k"), NodeId(1));
+        node.on_purge_confirmed(Time(2), &key("k"), NodeId(1), 1);
         node.on_tick(Time(500));
         assert_eq!(told(&mut node), [2]);
         // Node 2 leaves, and once the fallback window ends, no ring holds
@@ -3896,6 +4406,7 @@ mod tests {
                 request: Request::head(key(name)),
                 stale: None,
                 direct: false,
+                first_part: 0,
             };
             node.on_request(Time(1), GatewayRequestId(id as u64), read);
             let actions = node.drain();

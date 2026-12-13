@@ -75,8 +75,9 @@ enum Body {
     Held(Bytes),
     /// A body whose head just arrived, gathering its readers.
     Arriving(Vec<Reader>),
-    /// A body passing through to the readers it had as its head arrived.
-    Passing,
+    /// Reply readers are fixed after the head. Writes for later frames
+    /// join as the driver crosses each block batch.
+    Passing(Vec<Gathering>),
     /// The home's region of an upload, by each range's start, which holds
     /// `reserved` bytes of the warming budget.
     Kept {
@@ -127,14 +128,6 @@ pub struct NodeEngine {
     tasks: BTreeMap<OriginRequestId, tokio::task::AbortHandle>,
     /// Entries appended to the metadata file since it was last synced.
     unsynced_metadata: bool,
-    /// A rewrite of the metadata file runs on a blocking thread. Entries
-    /// saved meanwhile wait here, and a rewrite asked for meanwhile waits
-    /// in `next_rewrite`, in place of those before it.
-    rewriting_metadata: bool,
-    saved_meanwhile: Vec<(ObjectKey, Option<node::Meta>)>,
-    next_rewrite: Option<Vec<(ObjectKey, node::Meta)>>,
-    /// Where each node in the ring is reached, for answering ring requests.
-    addresses: BTreeMap<NodeId, String>,
     /// The nodes membership holds down, which answers tell gateways of.
     down: Vec<NodeId>,
     events: Events,
@@ -176,7 +169,7 @@ struct Work {
     /// Leases and lease reports to send.
     notices: Vec<(NodeId, NodeRequest)>,
     /// Purges to pass on.
-    purges: Vec<(NodeId, ObjectKey)>,
+    purges: Vec<(NodeId, ObjectKey, u64)>,
     deletes: Vec<String>,
     writes: Vec<(Location, Bytes)>,
     /// Slots to verify: location, length and checksum.
@@ -185,23 +178,18 @@ struct Work {
     spots: Vec<(VersionId, SpotParts)>,
     /// Slots were erased outside a purge, so the slab file needs a sync.
     erased: bool,
-    /// A rewrite of the metadata file to start.
-    rewrite: Option<Vec<(ObjectKey, node::Meta)>>,
 }
 
 impl NodeEngine {
-    /// A node started over `disk`. `addresses` say where the nodes of its
-    /// first ring are reached.
+    /// A node started over `disk`.
     pub fn new(
         node: Node,
         origins: Rc<Origins>,
         peers: Rc<Peers>,
         disk: Arc<Disk>,
-        addresses: BTreeMap<NodeId, String>,
         metrics: Arc<Metrics>,
     ) -> SharedNode {
         let engine = Rc::new(RefCell::new(NodeEngine {
-            addresses,
             down: Vec::new(),
             started: Instant::now(),
             metrics,
@@ -215,9 +203,6 @@ impl NodeEngine {
             work: Work::default(),
             tasks: BTreeMap::new(),
             unsynced_metadata: false,
-            rewriting_metadata: false,
-            saved_meanwhile: Vec::new(),
-            next_rewrite: None,
             events: Events::default(),
             warm_budget: WARM_BUDGET,
             purging: false,
@@ -260,15 +245,14 @@ impl NodeEngine {
         engine.borrow().node.ring().clone()
     }
 
-    /// Membership changed the ring, whose nodes are reached at `addresses`.
-    pub fn on_ring(engine: &SharedNode, ring: Ring, addresses: BTreeMap<NodeId, String>) {
+    /// Membership changed the placement ring.
+    pub fn on_ring(engine: &SharedNode, ring: Ring) {
         let work = {
             let mut this = engine.borrow_mut();
             let now = this.now();
             if ring.version() != this.node.ring().version() {
                 this.metrics.ring_changed(false);
             }
-            this.addresses = addresses;
             this.node.on_ring(now, ring);
             this.pump()
         };
@@ -301,6 +285,7 @@ impl NodeEngine {
         Versions {
             ring: this.node.ring().version(),
             down: down_version(&this.down),
+            routes: Some(this.peers.revision(this.node.ring())),
         }
     }
 
@@ -377,13 +362,10 @@ impl NodeEngine {
         };
         start(engine, work);
         let disk = engine.borrow().disk.clone();
-        let failures = disk.journal_failures();
         tokio::task::spawn_blocking(move || {
             // A purge whose log entry or erasures failed goes unconfirmed,
             // and its coordinator tells the node again.
-            if disk.applied(logged) > failures {
-                return Err(io::Error::other("the purge could not be logged or erased"));
-            }
+            disk.applied(logged)?;
             // The erased slots' bytes, then the records that no longer
             // name them.
             disk.sync_slabs()?;
@@ -396,11 +378,11 @@ impl NodeEngine {
     }
 
     /// `node` confirmed it purged `key`.
-    fn purge_confirmed(engine: &SharedNode, key: &ObjectKey, node: NodeId) {
+    fn purge_confirmed(engine: &SharedNode, key: &ObjectKey, node: NodeId, generation: u64) {
         let work = {
             let mut this = engine.borrow_mut();
             let now = this.now();
-            this.node.on_purge_confirmed(now, key, node);
+            this.node.on_purge_confirmed(now, key, node, generation);
             this.pump()
         };
         start(engine, work);
@@ -519,8 +501,7 @@ impl NodeEngine {
                 let disk = this.disk.clone();
                 let saved = disk.issued();
                 tokio::task::spawn_blocking(move || {
-                    disk.applied(saved);
-                    if let Err(error) = disk.sync_metadata() {
+                    if let Err(error) = disk.applied(saved).and_then(|()| disk.sync_metadata()) {
                         log!(Warn, "syncing the metadata file failed", error = error);
                     }
                 });
@@ -532,14 +513,14 @@ impl NodeEngine {
 
     pub fn is_idle(engine: &SharedNode) -> bool {
         let this = engine.borrow();
-        this.node.is_idle() && !this.rewriting_metadata
+        this.node.is_idle()
     }
 
     /// Rewrites the metadata file least recently used first, syncs the
     /// disk and marks its slot table clean. Call once idle.
     pub fn shut_down(engine: &SharedNode) -> io::Result<()> {
         let this = engine.borrow();
-        this.disk.applied(this.disk.issued());
+        this.disk.applied(this.disk.issued())?;
         this.disk.rewrite_metadata(&this.node.saved_metadata())?;
         this.disk.shut_down()
     }
@@ -632,8 +613,8 @@ impl NodeEngine {
                     Some(bytes) => self.work.writes.push((location, bytes)),
                     None => self.node.on_write_failed(location),
                 },
-                // Only a body's first readers read it as it passes.
-                Some(Body::Passing) | None => self.node.on_write_failed(location),
+                Some(Body::Passing(slots)) => slots.push(Gathering::new(location, offset, len)),
+                None => self.node.on_write_failed(location),
             },
             node::Action::Record { location, record } => {
                 self.disk.journal(Entry::Record { location, record });
@@ -645,13 +626,10 @@ impl NodeEngine {
             node::Action::Forget { key } => self.save(&key, None),
             // Rare: once the file holds twice the metadata capacity.
             node::Action::RewriteMetadata { entries } => {
-                if self.rewriting_metadata {
-                    self.saved_meanwhile.clear();
-                    self.next_rewrite = Some(entries);
-                } else {
-                    self.rewriting_metadata = true;
-                    self.work.rewrite = Some(entries);
-                }
+                self.disk.journal(Entry::Rewrite { entries });
+            }
+            node::Action::Retire { location, record } => {
+                self.disk.journal(Entry::Retire { location, record });
             }
             node::Action::Verify {
                 location,
@@ -670,7 +648,11 @@ impl NodeEngine {
             node::Action::SavePurge { key, nodes } => {
                 self.disk.journal(Entry::SavePurge { key, nodes });
             }
-            node::Action::PassPurge { node, key } => self.work.purges.push((node, key)),
+            node::Action::PassPurge {
+                node,
+                key,
+                generation,
+            } => self.work.purges.push((node, key, generation)),
             node::Action::Release { origin } => {
                 if let Some(Body::Kept { reserved, .. }) = self.bodies.remove(&origin) {
                     self.warm_budget += reserved;
@@ -770,7 +752,7 @@ impl NodeEngine {
                     }
                     // The reply ends short, and the gateway reads the rest
                     // from elsewhere.
-                    Some(Body::Passing) | None => Part::Held {
+                    Some(Body::Passing(_)) | None => Part::Held {
                         bytes: Bytes::new(),
                         len,
                     },
@@ -795,10 +777,6 @@ impl NodeEngine {
     }
 
     fn save(&mut self, key: &ObjectKey, meta: Option<&node::Meta>) {
-        if self.rewriting_metadata {
-            self.saved_meanwhile.push((key.clone(), meta.cloned()));
-            return;
-        }
         let meta = meta.cloned();
         self.disk.journal(Entry::Append {
             key: key.clone(),
@@ -833,47 +811,16 @@ fn slice(bytes: &Bytes, offset: u64, len: u64) -> Option<Bytes> {
     Some(bytes.slice(range))
 }
 
-/// Rewrites the metadata file on a blocking thread, then any rewrite asked
-/// for meanwhile, then appends the entries saved meanwhile.
-async fn rewrite_metadata(engine: SharedNode, entries: Vec<(ObjectKey, node::Meta)>) {
-    let mut entries = entries;
-    loop {
-        let disk = engine.borrow().disk.clone();
-        let rewritten = tokio::task::spawn_blocking(move || disk.rewrite_metadata(&entries)).await;
-        if let Err(error) = rewritten
-            .map_err(io::Error::other)
-            .and_then(|result| result)
-        {
-            log!(Warn, "rewriting the metadata file failed", error = error);
-        }
-        let mut this = engine.borrow_mut();
-        match this.next_rewrite.take() {
-            Some(next) => entries = next,
-            None => {
-                this.rewriting_metadata = false;
-                for (key, meta) in std::mem::take(&mut this.saved_meanwhile) {
-                    this.save(&key, meta.as_ref());
-                }
-                return;
-            }
-        }
-    }
-}
-
 /// Starts the work the node's actions left: S3 requests and reads of
 /// previous owners, whose results come back to this thread; block writes,
 /// verifications and syncs on worker and blocking threads; and messages
 /// to other nodes.
 fn start(engine: &SharedNode, work: Work) {
-    if let Some(entries) = work.rewrite {
-        tokio::task::spawn_local(rewrite_metadata(engine.clone(), entries));
-    }
     if work.erased {
         let disk = engine.borrow().disk.clone();
         let erased = disk.issued();
         tokio::task::spawn_blocking(move || {
-            disk.applied(erased);
-            if let Err(error) = disk.sync_slabs() {
+            if let Err(error) = disk.applied(erased).and_then(|()| disk.sync_slabs()) {
                 log!(Warn, "syncing erased slots failed", error = error);
             }
         });
@@ -910,7 +857,7 @@ fn start(engine: &SharedNode, work: Work) {
             }
         });
     }
-    for (node, key) in work.purges {
+    for (node, key, generation) in work.purges {
         let engine = engine.clone();
         let peers = engine.borrow().peers.clone();
         tokio::task::spawn_local(async move {
@@ -926,7 +873,7 @@ fn start(engine: &SharedNode, work: Work) {
                     ..
                 })) => {
                     peers.idle(body);
-                    NodeEngine::purge_confirmed(&engine, &key, node);
+                    NodeEngine::purge_confirmed(&engine, &key, node, generation);
                 }
                 Ok(Ok(_)) => log!(
                     Warn,
@@ -1095,7 +1042,7 @@ async fn fetch(engine: SharedNode, origin: OriginRequestId, request: Request, st
         }
         let work = this.pump();
         let readers = match this.bodies.get_mut(&origin) {
-            Some(body) => match std::mem::replace(body, Body::Passing) {
+            Some(body) => match std::mem::replace(body, Body::Passing(Vec::new())) {
                 Body::Arriving(readers) => readers,
                 held => {
                     *body = held;
@@ -1104,11 +1051,12 @@ async fn fetch(engine: SharedNode, origin: OriginRequestId, request: Request, st
             },
             None => Vec::new(),
         };
-        (work, arriving.map(|body| (body, readers)))
+        let next = this.node.next_admission(origin);
+        (work, arriving.map(|body| (body, readers, next)))
     };
     start(&engine, work);
-    if let Some((body, readers)) = passing {
-        pass_through(&engine, body, readers).await;
+    if let Some((body, readers, next)) = passing {
+        pass_through(&engine, origin, body, readers, next).await;
     }
 }
 
@@ -1177,11 +1125,28 @@ struct Gathering {
     bytes: Vec<u8>,
 }
 
+impl Gathering {
+    fn new(location: Location, start: u64, len: u64) -> Self {
+        Self {
+            location,
+            start,
+            end: start + len,
+            bytes: Vec::new(),
+        }
+    }
+}
+
 /// Passes an arriving S3 body to its readers in lockstep: each chunk goes
 /// to every reply that reads it before the next chunk is read, so the
 /// slowest gateway paces S3. Each slot is written once its bytes are in.
 /// Readers of bytes that never arrive get a short reply, or a failed write.
-async fn pass_through(engine: &SharedNode, mut body: Incoming, readers: Vec<Reader>) {
+async fn pass_through(
+    engine: &SharedNode,
+    origin: OriginRequestId,
+    mut body: Incoming,
+    readers: Vec<Reader>,
+    mut next: Option<u64>,
+) {
     let mut replies = Vec::new();
     let mut gathering = Vec::new();
     for reader in readers {
@@ -1195,27 +1160,37 @@ async fn pass_through(engine: &SharedNode, mut body: Incoming, readers: Vec<Read
                 location,
                 offset,
                 len,
-            } => gathering.push(Gathering {
-                location,
-                start: offset,
-                end: offset + len,
-                bytes: Vec::new(),
-            }),
+            } => gathering.push(Gathering::new(location, offset, len)),
         }
     }
-    let end = replies
-        .iter()
-        .map(|(_, end, _)| *end)
-        .chain(gathering.iter().map(|slot| slot.end))
-        .max()
-        .unwrap_or(0);
     let mut position = 0;
-    while position < end {
+    loop {
+        replies.retain(|(_, end, chunks)| {
+            *end > position && chunks.as_ref().is_some_and(|sender| !sender.is_closed())
+        });
+        if replies.is_empty() && gathering.is_empty() {
+            break;
+        }
         let chunk = match origin::next_frame(&mut body).await {
             Ok(Some(chunk)) => chunk,
             Ok(None) | Err(_) => break,
         };
         let chunk_end = position + chunk.len() as u64;
+        // One frame can cross several boundaries. Sign up each write
+        // before passing any of that frame to the corresponding slot.
+        while !replies.is_empty() && next.is_some_and(|offset| offset < chunk_end) {
+            let work = {
+                let mut this = engine.borrow_mut();
+                this.node.on_stream_progress(origin);
+                let work = this.pump();
+                if let Some(Body::Passing(slots)) = this.bodies.get_mut(&origin) {
+                    gathering.append(slots);
+                }
+                next = this.node.next_admission(origin);
+                work
+            };
+            start(engine, work);
+        }
         for (start, end, chunks) in &mut replies {
             let (from, to) = (position.max(*start), chunk_end.min(*end));
             if from < to
@@ -1278,7 +1253,7 @@ fn write(engine: &SharedNode, location: Location, bytes: Bytes) {
             let (disk, bytes) = (disk.clone(), bytes.clone());
             let (bytes_in, readable) = oneshot::channel::<()>();
             let writing = tokio::task::spawn_blocking(move || {
-                disk.applied(issued);
+                disk.applied(issued)?;
                 disk.write(location, &bytes, move || {
                     let _ = bytes_in.send(());
                 })
@@ -1522,7 +1497,7 @@ async fn serve_connection(
             NodeRequest::Ring => Reply {
                 answer: NodeAnswer::Ring {
                     ring: NodeEngine::ring(engine),
-                    addresses: engine.borrow().addresses.clone(),
+                    addresses: engine.borrow().peers.routes(),
                     down: engine.borrow().down.clone(),
                 },
                 body: Vec::new(),
@@ -1869,6 +1844,19 @@ async fn send_body(
                     }
                     sent += total;
                     continue;
+                }
+                // Release the head with the first cached bytes before a
+                // worker takes the long send. Keep cold pages and bulk
+                // encryption off the event loop.
+                if !connection.kernel_tls() && total > most {
+                    let (offset, len) = &mut run[0];
+                    let first = (*len).min(8192);
+                    if disk.cached(*offset, first) {
+                        disk.send_cached(connection.stream(), *offset, first)
+                            .await?;
+                        *offset += first;
+                        *len -= first;
+                    }
                 }
                 let socket = connection.stream().as_fd().try_clone_to_owned()?;
                 tokio::task::spawn_blocking(move || {

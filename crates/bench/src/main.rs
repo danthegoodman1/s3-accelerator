@@ -17,7 +17,7 @@
 //! ```console
 //! cargo build --release -p s3-accelerator -p s3-accelerator-bench
 //! target/release/s3-accelerator-bench [--scale X] [--clients N] [--origin-latency-ms MS] [--dir DIR]
-//!     [--metadata on|off]
+//!     [--metadata on|off] [--hit-passes N]
 //! ```
 //!
 //! Both processes serve their admin listener. Between runs, the benchmark
@@ -51,6 +51,8 @@ struct Args {
     /// Multiplies every data size.
     scale: f64,
     clients: usize,
+    /// Repetitions of the warm subset within each page-cache measurement.
+    hit_passes: usize,
     latency: Duration,
     /// The slab file's extent size.
     extent: u64,
@@ -70,6 +72,7 @@ fn args() -> Args {
         server: exe.with_file_name("s3-accelerator"),
         scale: 1.0,
         clients: 32,
+        hit_passes: 1,
         latency: Duration::from_millis(20),
         extent: MIB,
         only: None,
@@ -88,6 +91,12 @@ fn args() -> Args {
             "--clients" => args.clients = value.parse().unwrap(),
             "--extent-mib" => args.extent = value.parse::<u64>().unwrap() * MIB,
             "--only" => args.only = Some(value),
+            "--hit-passes" => {
+                args.hit_passes = value
+                    .parse::<std::num::NonZeroUsize>()
+                    .expect("--hit-passes takes a positive integer")
+                    .get();
+            }
             "--scrape-ms" => {
                 args.scrape = Some(Duration::from_millis(value.parse().unwrap()));
             }
@@ -305,6 +314,10 @@ impl Bench {
         let some: Vec<Get> = objects.iter().take(32).cloned().collect();
         self.measure(&cluster, "Caching a subset", clients, some.clone())
             .await;
+        // Keep the working set fixed while collecting enough tail samples.
+        let passes = self.args.hit_passes;
+        let warm = some.len();
+        let some: Vec<_> = (0..passes).flat_map(|_| some.iter().cloned()).collect();
         let row = self.measure(&cluster, "Hits from the page cache", clients, some.clone());
         rows.push(row.await);
         let row = self.measure(&cluster, "Hits from the page cache, 1 client", 1, some);
@@ -351,13 +364,11 @@ impl Bench {
         );
         cluster.stop();
         let notes = format!(
-            "{count} objects of 64 MiB, which the cache admits on their first read. The node's \
-             fill budget is 4 GiB, and each block holds its share from its fill's start until \
-             it is durable; the drive's writes trail S3's bodies, so misses past the budget \
-             stream from S3 without admission. \"Hits\" reads every object again, more than the page cache \
-             keeps of blocks read once; \"Hits from the page cache\" rereads 2 GiB of them, \
-             and \"Hits from the drive\" reads them all after the slab file leaves the page \
-             cache. A miss's first byte includes S3's {} ms.",
+            "{count} objects of 64 MiB, admitted on the first read. A block holds its share of the \
+             4 GiB fill budget until durable. Misses past the budget stream from S3 without admission. \
+             \"Hits\" reads every object again. Each page-cache measurement covers {warm} \
+             warm objects with {passes} reads per object. The drive measurement reads the full set after the slab file \
+             leaves the page cache. A miss's first byte includes S3's {} ms.",
             self.args.latency.as_millis()
         );
         self.table("Hits and fills", &rows, &notes);

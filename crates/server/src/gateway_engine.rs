@@ -16,6 +16,7 @@ use crate::peers::{Exchanged, NodeBody, Peers};
 use crate::protocol::{self, Hint, NodeAnswer, NodeRequest, RequestId, Versions};
 use s3_accelerator_core::Time;
 use s3_accelerator_core::gateway::{self, ClientRequestId, Gateway, NodeRequestId};
+use s3_accelerator_core::membership::Route;
 use s3_accelerator_core::node::{HotHint, Read};
 use s3_accelerator_core::placement::{NodeId, Placement, Ring};
 use s3_accelerator_core::s3::{ObjectKey, Request, ResponseHead};
@@ -64,9 +65,36 @@ pub enum Shared {
     Ring {
         from: u64,
         ring: Ring,
-        addresses: BTreeMap<NodeId, String>,
+        addresses: BTreeMap<NodeId, Route>,
         down: Vec<NodeId>,
     },
+}
+
+/// The client's lifetime owns the read, including early returns and
+/// cancellation while awaiting the head or forwarding a body.
+pub struct ClientRead {
+    engine: SharedGateway,
+    id: ClientRequestId,
+    events: mpsc::UnboundedReceiver<Event>,
+}
+
+impl ClientRead {
+    pub async fn recv(&mut self) -> Option<Event> {
+        self.events.recv().await
+    }
+}
+
+impl Drop for ClientRead {
+    fn drop(&mut self) {
+        let mut engine = self.engine.borrow_mut();
+        if engine.clients.remove(&self.id).is_some() {
+            engine.request_ids.remove(&self.id);
+            engine.gateway.on_cancel(self.id);
+            let work = engine.pump();
+            drop(engine);
+            start(&self.engine, work);
+        }
+    }
 }
 
 pub struct GatewayEngine {
@@ -78,6 +106,8 @@ pub struct GatewayEngine {
     clients: BTreeMap<ClientRequestId, mpsc::UnboundedSender<Event>>,
     /// Each client read's ID, which its node requests carry.
     request_ids: BTreeMap<ClientRequestId, RequestId>,
+    /// A task owns the connection until the response head arrives.
+    pending: BTreeMap<NodeRequestId, tokio::task::AbortHandle>,
     /// Nodes' answered bodies, until forwarded or discarded.
     relayed: BTreeMap<NodeRequestId, NodeBody>,
     /// Reads to send to nodes, with their client reads' IDs, and nodes to
@@ -106,6 +136,7 @@ impl GatewayEngine {
             clients: BTreeMap::new(),
             request_ids: BTreeMap::new(),
             relayed: BTreeMap::new(),
+            pending: BTreeMap::new(),
             sends: Vec::new(),
             ring_fetches: Vec::new(),
             siblings,
@@ -178,9 +209,9 @@ impl GatewayEngine {
         engine: &SharedGateway,
         request: Request,
         request_id: Option<RequestId>,
-    ) -> mpsc::UnboundedReceiver<Event> {
+    ) -> ClientRead {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let work = {
+        let (id, work) = {
             let mut this = engine.borrow_mut();
             this.next_id += 1;
             let id = ClientRequestId(this.next_id);
@@ -190,10 +221,14 @@ impl GatewayEngine {
             }
             let now = this.now();
             this.gateway.on_request(now, id, request);
-            this.pump()
+            (id, this.pump())
         };
         start(engine, work);
-        receiver
+        ClientRead {
+            engine: engine.clone(),
+            id,
+            events: receiver,
+        }
     }
 
     /// The client's connection copied `copied` bytes of the node's body.
@@ -325,24 +360,26 @@ impl GatewayEngine {
         let work = {
             let mut this = engine.borrow_mut();
             let now = this.now();
-            this.gateway
-                .on_ring_version(now, node, versions.ring, versions.down);
+            this.observe_versions(now, node, versions);
             this.pump()
         };
         start(engine, work);
+    }
+
+    fn observe_versions(&mut self, now: Time, node: NodeId, versions: Versions) {
+        self.gateway
+            .on_ring_version(now, node, versions.ring, versions.down);
+        if let Some(remote) = versions.routes
+            && remote != self.peers.revision(self.gateway.ring())
+        {
+            self.gateway.on_routes_changed(now, node, remote);
+        }
     }
 
     /// Lets the gateway fail over from nodes that time out.
     pub fn tick(engine: &SharedGateway) {
         let work = {
             let mut this = engine.borrow_mut();
-            let GatewayEngine {
-                clients,
-                request_ids,
-                ..
-            } = &mut *this;
-            clients.retain(|_, client| !client.is_closed());
-            request_ids.retain(|id, _| clients.contains_key(id));
             let now = this.now();
             this.gateway.on_tick(now);
             this.pump()
@@ -391,7 +428,7 @@ impl GatewayEngine {
                 };
                 // A client that hung up needs no more of its body.
                 if !self.tell(request, Event::Forward { from, body, len }) {
-                    self.gateway.on_forwarded(now, from, len);
+                    self.gateway.on_cancel(request);
                 }
             }
             gateway::Action::Abort { request } => {
@@ -403,6 +440,14 @@ impl GatewayEngine {
                 self.tell(request, Event::Respond(head));
                 self.clients.remove(&request);
                 self.request_ids.remove(&request);
+            }
+            gateway::Action::Cancel { id } => {
+                if let Some(task) = self.pending.remove(&id) {
+                    task.abort();
+                } else {
+                    // Sent and abandoned within the same batch.
+                    self.sends.retain(|(_, part, ..)| *part != id);
+                }
             }
             gateway::Action::Discard { id } => {
                 if let Some(body) = self.relayed.remove(&id) {
@@ -449,14 +494,16 @@ struct Work {
 /// or answers out of protocol, fails the read over at once, as a 5xx does.
 fn start(engine: &SharedGateway, work: Work) {
     for (node, id, read, request_id) in work.sends {
+        let owner = engine;
         let engine = engine.clone();
-        tokio::task::spawn_local(async move {
+        let task = tokio::task::spawn_local(async move {
             let peers = engine.borrow().peers.clone();
             let request = NodeRequest::Read(read);
             let exchanged = peers.exchange_for(node, &request, request_id).await;
             let work = {
                 let mut this = engine.borrow_mut();
                 let now = this.now();
+                this.pending.remove(&id);
                 let versions = exchanged
                     .as_ref()
                     .ok()
@@ -518,13 +565,13 @@ fn start(engine: &SharedGateway, work: Work) {
                     }
                 }
                 if let Some(versions) = versions {
-                    this.gateway
-                        .on_ring_version(now, node, versions.ring, versions.down);
+                    this.observe_versions(now, node, versions);
                 }
                 this.pump()
             };
             start(&engine, work);
         });
+        owner.borrow_mut().pending.insert(id, task.abort_handle());
     }
     for node in work.ring_fetches {
         let engine = engine.clone();
@@ -610,6 +657,131 @@ mod tests {
             })
             .collect();
         Ring::new(version, members)
+    }
+
+    /// A peer accepts the whole window, answers one head and stalls the
+    /// other. Dropping the client closes both connections without progress.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnected_reader_drops_the_entire_window() {
+        use crate::http::{Connection, Framing};
+        use crate::protocol::{decode_request, encode_answer};
+        use s3_accelerator_core::node::ObjectMeta;
+        use s3_accelerator_core::s3::{ContentRange, ETag};
+        use tokio::net::TcpListener;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap().to_string();
+                let peers = Peers::new(
+                    [(NodeId(0), address)].into(),
+                    "s".into(),
+                    None,
+                    Default::default(),
+                );
+                let engine = GatewayEngine::new(
+                    ring(1, &[0]),
+                    crate::config::CacheConfig::default().gateway_config(),
+                    peers,
+                    Arc::default(),
+                    Vec::new(),
+                );
+                let key = ObjectKey {
+                    bucket: "b".into(),
+                    key: "k".into(),
+                };
+                let size = 1 << 30;
+                let tag = ETag("\"v1\"".into());
+                // Supply a known version so the read immediately fans out.
+                {
+                    let mut driver = engine.borrow_mut();
+                    let gateway = &mut driver.gateway;
+                    gateway.on_request(Time(0), ClientRequestId(0), Request::head(key.clone()));
+                    let Some(gateway::Action::Send { id, .. }) = gateway.drain().pop() else {
+                        panic!()
+                    };
+                    gateway.on_node_metadata(
+                        Time(0),
+                        id,
+                        ObjectMeta {
+                            size,
+                            etag: tag.clone(),
+                            headers: vec![],
+                            age: 0,
+                        },
+                    );
+                    gateway.drain();
+                }
+                let mut read = GatewayEngine::read(&engine, Request::get(key.clone()), None);
+                let mut connections = Vec::new();
+                let mut requested = 0;
+                for _ in 0..2 {
+                    let mut peer = Connection::new(listener.accept().await.unwrap().0);
+                    let h = peer.read_head().await.unwrap().unwrap();
+                    let NodeRequest::Read(Read::Range(range)) =
+                        decode_request(&h.path, &h.query, &h.headers, 0).unwrap()
+                    else {
+                        panic!()
+                    };
+                    let len = range.last - range.first + 1;
+                    requested += len;
+                    if range.first == 0 {
+                        let head = ResponseHead {
+                            status: 206,
+                            etag: Some(tag.clone()),
+                            content_length: len,
+                            content_range: Some(ContentRange {
+                                first: 0,
+                                last: range.last,
+                                size,
+                            }),
+                            headers: vec![],
+                        };
+                        let answer = NodeAnswer::Respond {
+                            head,
+                            meta: None,
+                            hot: vec![],
+                            s3_error: false,
+                        };
+                        let (status, headers) = encode_answer(
+                            &answer,
+                            Versions {
+                                ring: 1,
+                                down: 0,
+                                routes: None,
+                            },
+                        );
+                        peer.write_response_head(status, &headers, Framing::Length(len), true)
+                            .await
+                            .unwrap();
+                    }
+                    connections.push(peer);
+                }
+                assert_eq!(requested, 64 << 20);
+                assert!(matches!(read.recv().await, Some(Event::Start(_))));
+                assert!(matches!(read.recv().await, Some(Event::Forward { .. })));
+                drop(read);
+                for mut peer in connections {
+                    assert!(
+                        tokio::time::timeout(Duration::from_secs(2), peer.read_head())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                // A disconnect before the first answer cancels the home too.
+                let other = ObjectKey {
+                    key: "other".into(),
+                    ..key
+                };
+                let abandoned = GatewayEngine::read(&engine, Request::head(other), None);
+                drop(abandoned);
+                let driver = engine.borrow();
+                assert!(driver.gateway.is_idle() && driver.pending.is_empty());
+                assert!(driver.clients.is_empty() && driver.relayed.is_empty());
+            })
+            .await;
     }
 
     fn shared(from: u64, ring: Ring, down: Vec<NodeId>) -> Shared {

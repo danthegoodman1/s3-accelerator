@@ -149,3 +149,26 @@ fn a_purge_reaches_every_gateway_within_the_purge_window() {
     }
     assert_eq!(head(&mut sim), 1, "after the purge window");
 }
+
+#[test]
+fn overlapping_purges_survive_a_coordinator_crash() {
+    let mut sim = Simulator::new(3, options());
+    let owner = cached_and_deleted(&mut sim);
+    let home = sim.home(&key());
+    sim.start_purge(&key()).unwrap();
+    sim.shut_down(owner).unwrap();
+    sim.start_purge(&key()).unwrap();
+    sim.crash(home).unwrap();
+    sim.restart(home).unwrap();
+    wait(&mut sim);
+    assert_eq!(sim.pending_purges(home), [(key(), vec![owner])]);
+    sim.restart(owner).unwrap();
+    wait(&mut sim);
+    assert_purged(&sim);
+}
+
+// Cancelling a warm check must also release the driver's pending request.
+#[test]
+fn a_purge_releases_the_superseded_warm_check() {
+    Simulator::from_seed(3).run().unwrap();
+}

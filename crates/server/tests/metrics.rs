@@ -184,3 +184,81 @@ async fn responses_name_their_request_ids() {
         })
         .await;
 }
+
+/// Rebuild a dense table while serving health probes. Report the longest
+/// round trip for comparisons without imposing a host-specific time limit.
+#[tokio::test(flavor = "current_thread")]
+async fn health_probes_during_a_dense_restart() {
+    use s3_accelerator::disk::{Disk, encode_record};
+    use s3_accelerator_core::{
+        node::SlotRecord,
+        placement::PlacementHash,
+        store::{StoreConfig, VersionId},
+    };
+    use std::os::unix::fs::FileExt;
+    const EXTENTS: u32 = 65_536;
+    LocalSet::new()
+        .run_until(async {
+            let (port, _origin) = start_origin().await;
+            let dir = data_dir();
+            let store = StoreConfig {
+                extent_size: 4096,
+                extents: EXTENTS,
+                min_slot: 4096,
+                max_slot: 4096,
+            };
+            let (disk, _) = Disk::open(&dir, store).unwrap();
+            // The newly allocated slab contains zeroes. Give each extent
+            // a valid record without waiting for 65,536 individual syncs.
+            let checksum = xxhash_rust::xxh3::xxh3_64(&[0; 4096]);
+            let records: Vec<_> = (0..u64::from(EXTENTS))
+                .flat_map(|index| {
+                    let record = SlotRecord {
+                        version: VersionId { key: 0, version: 1 },
+                        index,
+                        len: 4096,
+                        placement: PlacementHash(index / 16),
+                    };
+                    encode_record(&record, checksum, disk.run())
+                })
+                .collect();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("slots"))
+                .unwrap()
+                .write_all_at(&records, 4096)
+                .unwrap();
+            disk.shut_down().unwrap();
+            drop(disk);
+            let settings = format!("block_size = 4096\nextents = {EXTENTS}");
+            let server =
+                Server::start_with(port, &dir, r#"{ bucket = "bucket" }"#, "", &settings).await;
+            let started = Instant::now();
+            let mut longest = Duration::ZERO;
+            let mut probes = 0;
+            let mut recovering = 0;
+            loop {
+                let from = Instant::now();
+                assert_eq!(
+                    admin(server.admin_port, "/healthz").await,
+                    (200, "ok\n".into())
+                );
+                let (status, body) = admin(server.admin_port, "/readyz").await;
+                longest = longest.max(from.elapsed());
+                probes += 1;
+                if status == 200 {
+                    break;
+                }
+                assert_eq!(status, 503);
+                recovering += usize::from(body.contains("recovering"));
+                assert!(started.elapsed() < Duration::from_secs(20), "{body}");
+            }
+            println!(
+                "{probes} probe pairs, {recovering} during recovery, slowest pair {longest:?}"
+            );
+            assert!(recovering > 0);
+            server.stop().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+}

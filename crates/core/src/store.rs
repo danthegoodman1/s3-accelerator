@@ -10,6 +10,7 @@
 use crate::placement::PlacementHash;
 use crate::s3::{ETag, ObjectKey};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +164,9 @@ pub struct Store {
     /// Blocks the node no longer owns, which eviction takes first, with the
     /// sequence number of the entry each was marked in.
     disowned: VecDeque<(Location, u64)>,
+    /// The next key to check, until this ring's pass is complete.
+    scan: Option<Bound<BlockKey>>,
+    prioritize: bool,
     next_seq: u64,
     /// Blocks evicted since the last drain, the slots they held, and
     /// whether each was disowned.
@@ -197,7 +201,15 @@ pub struct ClassUsage {
     pub blocks: u64,
 }
 
+/// A partially rebuilt store cannot allocate slots until free space
+/// has been reconciled once with all the restored records.
+pub struct Replay(Store);
+
 impl Store {
+    pub fn replay(config: StoreConfig) -> Replay {
+        Replay(Store::new(config))
+    }
+
     pub fn new(config: StoreConfig) -> Store {
         assert!(config.min_slot.is_power_of_two() && config.max_slot.is_power_of_two());
         assert!(config.min_slot <= config.max_slot);
@@ -233,6 +245,8 @@ impl Store {
             ghost: VecDeque::new(),
             ghosts: BTreeMap::new(),
             disowned: VecDeque::new(),
+            scan: None,
+            prioritize: false,
             next_seq: 1,
             evicted: Vec::new(),
         }
@@ -286,8 +300,9 @@ impl Store {
     }
 
     /// Reserves a slot for a block about to fill, evicting blocks as needed.
-    /// Returns `None` when every candidate is pinned or filling; the owner
-    /// then serves the block without storing it.
+    /// Returns `None` when no victim is eligible, including when a resize
+    /// has yet to rule out a higher-priority victim. The owner then serves
+    /// the block without storing it.
     pub fn reserve(
         &mut self,
         key: BlockKey,
@@ -330,6 +345,9 @@ impl Store {
         };
         self.hold(location, key);
         self.extents[location.extent as usize].busy += 1;
+        // Identify even in-progress fills during an ownership scan.
+        let seq = self.next_seq;
+        self.next_seq += 1;
         self.blocks.insert(
             key,
             Entry {
@@ -343,75 +361,10 @@ impl Store {
                 purged: false,
                 freq: 0,
                 queue: Queue::None,
-                seq: 0,
-            },
-        );
-        Some(location)
-    }
-
-    /// Puts back a block the slot table recorded at `location`, readable,
-    /// and unverified if `verify` holds a checksum. Returns false for a
-    /// record that cannot describe this store.
-    pub fn restore(
-        &mut self,
-        key: BlockKey,
-        location: Location,
-        len: u64,
-        hash: u64,
-        placement: PlacementHash,
-        verify: Option<u64>,
-    ) -> bool {
-        if len == 0 || len > self.config.max_slot || self.blocks.contains_key(&key) {
-            return false;
-        }
-        let class = self.class_of(len);
-        let size = self.classes[class].size;
-        let fits = location.offset.is_multiple_of(size)
-            && location.offset + size <= self.config.extent_size;
-        let Some(extent) = self.extents.get(location.extent as usize) else {
-            return false;
-        };
-        if !fits || extent.class.is_some_and(|assigned| assigned != class) {
-            return false;
-        }
-        if extent.class.is_none() {
-            self.free_extents.retain(|&free| free != location.extent);
-            self.assign(location.extent, class);
-        }
-        let state = &mut self.extents[location.extent as usize];
-        let Some(position) = state
-            .free
-            .iter()
-            .position(|&offset| offset == location.offset)
-        else {
-            return false;
-        };
-        state.free.swap_remove(position);
-        if state.free.is_empty() {
-            self.classes[class].with_space.remove(&location.extent);
-        }
-        self.hold(location, key);
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.small.push_back((location, seq));
-        self.small_bytes += size;
-        self.blocks.insert(
-            key,
-            Entry {
-                location,
-                len,
-                state: BlockState::Ready,
-                hash,
-                placement,
-                verify,
-                pins: 0,
-                purged: false,
-                freq: 0,
-                queue: Queue::Small,
                 seq,
             },
         );
-        true
+        Some(location)
     }
 
     /// A recovered block's bytes matched its checksum.
@@ -424,12 +377,10 @@ impl Store {
     /// The block's bytes are on disk: it becomes readable and joins the
     /// small queue, or the main queue if the ghost queue remembers it.
     pub fn filled(&mut self, key: BlockKey) {
-        let seq = self.next_seq;
-        self.next_seq += 1;
         let entry = self.blocks.get_mut(&key).expect("filled block exists");
         assert_eq!(entry.state, BlockState::Filling, "{key:?} filled twice");
         entry.state = BlockState::Ready;
-        entry.seq = seq;
+        let seq = entry.seq;
         self.extents[entry.location.extent as usize].busy -= 1;
         let size = self.classes[class_index(&self.config, entry.len)].size;
         let location = entry.location;
@@ -555,26 +506,48 @@ impl Store {
         entry
     }
 
-    /// Marks every readable block whose placement `owned` rejects, so
-    /// eviction takes them before any other, oldest mark first.
-    pub fn disown(&mut self, owned: impl Fn(PlacementHash) -> bool) {
-        self.disowned = self
-            .blocks
-            .iter()
-            .filter(|(_, entry)| entry.queue != Queue::None && !owned(entry.placement))
-            .map(|(_, entry)| (entry.location, entry.seq))
-            .collect();
+    /// Start a fresh pass after a ring change, discarding even partially
+    /// computed marks from the previous ring.
+    pub fn begin_resize(&mut self) {
+        self.disowned.clear();
+        self.scan = Some(Bound::Unbounded);
+        self.prioritize = false;
     }
 
-    /// Forgets which blocks are disowned, as when the ring changes again.
-    pub fn clear_disowned(&mut self) {
-        self.disowned.clear();
+    /// Score at most `limit` entries. Marks become eligible at fallback
+    /// expiry. A short window can expire while the pass is still running.
+    pub fn check_ownership(
+        &mut self,
+        limit: usize,
+        expired: bool,
+        owned: impl Fn(PlacementHash) -> bool,
+    ) {
+        self.prioritize = expired;
+        let Some(start) = self.scan.take() else {
+            return;
+        };
+        let mut entries = self.blocks.range((start, Bound::Unbounded));
+        for (_, entry) in entries.by_ref().take(limit) {
+            if !owned(entry.placement) {
+                self.disowned.push_back((entry.location, entry.seq));
+            }
+        }
+        self.scan = entries.next().map(|(&key, _)| Bound::Included(key));
+    }
+
+    #[cfg(test)]
+    fn disown(&mut self, owned: impl Fn(PlacementHash) -> bool) {
+        self.begin_resize();
+        self.check_ownership(self.blocks.len(), true, owned);
     }
 
     /// Evicts one block: a disowned one if any is unpinned, and otherwise
     /// by S3-FIFO. Returns the extent it left, or `None` when every queued
     /// block is pinned.
     fn evict_one(&mut self) -> Option<u32> {
+        if !self.prioritize {
+            return self.evict_by_frequency();
+        }
         for _ in 0..self.disowned.len() {
             let Some((location, seq)) = self.disowned.pop_front() else {
                 break;
@@ -584,11 +557,18 @@ impl Store {
             };
             // A mark counts only for the entry it was made on.
             match self.blocks.get(&key) {
-                Some(entry) if entry.seq != seq || entry.queue == Queue::None => {}
-                Some(entry) if entry.pins > 0 => self.disowned.push_back((location, seq)),
+                Some(entry) if entry.seq != seq => {}
+                Some(entry) if entry.pins > 0 || entry.queue == Queue::None => {
+                    self.disowned.push_back((location, seq))
+                }
                 Some(_) => return Some(self.evict(key, true).extent),
                 None => {}
             }
+        }
+        // The window may have elapsed before the pass finished. Keep
+        // owned blocks until all higher-priority victims are accounted for.
+        if self.scan.is_some() {
+            return None;
         }
         self.evict_by_frequency()
     }
@@ -711,6 +691,86 @@ impl Store {
 
 fn class_index(config: &StoreConfig, len: u64) -> usize {
     (config.slot_size(len) / config.min_slot).trailing_zeros() as usize
+}
+
+impl Replay {
+    /// Puts back a block the slot table recorded at `location`, readable,
+    /// and unverified if `verify` holds a checksum. Returns false for a
+    /// record that cannot describe this store.
+    pub fn restore(
+        &mut self,
+        key: BlockKey,
+        location: Location,
+        len: u64,
+        hash: u64,
+        placement: PlacementHash,
+        verify: Option<u64>,
+    ) -> bool {
+        let store = &mut self.0;
+        if len == 0 || len > store.config.max_slot || store.blocks.contains_key(&key) {
+            return false;
+        }
+        let class = store.class_of(len);
+        let size = store.classes[class].size;
+        let fits = location.offset.is_multiple_of(size)
+            && location.offset <= store.config.extent_size - size;
+        let Some(extent) = store.extents.get(location.extent as usize) else {
+            return false;
+        };
+        if !fits || extent.class.is_some_and(|assigned| assigned != class) {
+            return false;
+        }
+        if extent.class.is_none() {
+            store.assign(location.extent, class);
+        }
+        let state = &mut store.extents[location.extent as usize];
+        if state.slots[(location.offset / size) as usize].is_some() {
+            return false;
+        }
+        store.hold(location, key);
+        let seq = store.next_seq;
+        store.next_seq += 1;
+        store.small.push_back((location, seq));
+        store.small_bytes += size;
+        store.blocks.insert(
+            key,
+            Entry {
+                location,
+                len,
+                state: BlockState::Ready,
+                hash,
+                placement,
+                verify,
+                pins: 0,
+                purged: false,
+                freq: 0,
+                queue: Queue::Small,
+                seq,
+            },
+        );
+        true
+    }
+
+    /// Build each free list in descending order, so the next allocation
+    /// takes the lowest free extent and slot regardless of journal order.
+    pub fn finish(self) -> Store {
+        let mut store = self.0;
+        store.free_extents.retain(|&extent| {
+            let state = &mut store.extents[extent as usize];
+            let Some(class) = state.class else {
+                return true;
+            };
+            let class = &mut store.classes[class];
+            state
+                .free
+                .retain(|offset| state.slots[(offset / class.size) as usize].is_none());
+            if state.free.is_empty() {
+                class.with_space.remove(&extent);
+            }
+            false
+        });
+        store
+    }
 }
 
 #[cfg(test)]
@@ -867,7 +927,8 @@ mod tests {
         }
         store.disown(|_| false);
         store.hit(key(0));
-        store.clear_disowned();
+        store.begin_resize();
+        store.check_ownership(8, true, |_| true);
         fill(&mut store, 8, 16).unwrap();
         assert_eq!(evicted(&mut store), [key(1)]);
     }
@@ -1001,8 +1062,81 @@ mod tests {
     }
 
     #[test]
-    fn restored_blocks_take_their_recorded_slots() {
+    fn sparse_replay_excludes_restored_extents_and_taken_slots() {
+        let config = StoreConfig {
+            extents: 6,
+            ..store().config
+        };
+        let mut replay = Store::replay(config);
+        let at = |extent, offset| Location { extent, offset };
+        for (index, location, len) in [(0, at(4, 48), 16), (1, at(1, 8), 8), (2, at(4, 0), 16)] {
+            assert!(replay.restore(key(index), location, len, index, PlacementHash(1), None));
+        }
+        assert!(!replay.restore(key(8), at(4, 0), 16, 8, PlacementHash(1), None));
+        let mut store = replay.finish();
+        assert_eq!(store.free_extents, [5, 3, 2, 0]);
+        assert_eq!(fill(&mut store, 3, 16), Some(at(4, 16)));
+        assert_eq!(fill(&mut store, 4, 16), Some(at(4, 32)));
+        assert_eq!(fill(&mut store, 5, 16), Some(at(0, 0)));
+        assert_eq!(fill(&mut store, 6, 4), Some(at(2, 0)));
+        assert_eq!(store.block_at(at(4, 0)), Some(key(2)));
+        assert_eq!(store.block_at(at(1, 8)), Some(key(1)));
+    }
+
+    #[test]
+    fn an_unfinished_pass_preserves_eviction_priority() {
         let mut store = store();
+        for i in 0..8 {
+            store.reserve(key(i), 16, i, PlacementHash(i)).unwrap();
+            store.filled(key(i));
+        }
+        store.begin_resize();
+        store.check_ownership(4, true, |p| p.0 != 7);
+        assert!(fill(&mut store, 8, 16).is_none());
+        assert!(evicted(&mut store).is_empty());
+        store.check_ownership(4, true, |p| p.0 != 7);
+        fill(&mut store, 8, 16).unwrap();
+        assert_eq!(evicted(&mut store), [key(7)]);
+    }
+
+    #[test]
+    fn ownership_scans_are_bounded_and_restart_on_resize() {
+        use std::cell::Cell;
+        let mut store = store();
+        for i in 0..8 {
+            store.reserve(key(i), 16, i, PlacementHash(i));
+            if i != 6 {
+                store.filled(key(i));
+            }
+        }
+        store.begin_resize();
+        let calls = Cell::new(0);
+        store.check_ownership(3, false, |p| {
+            calls.set(calls.get() + 1);
+            p.0 != 2
+        });
+        assert_eq!(calls.get(), 3);
+        assert_eq!(store.disowned.len(), 1);
+        fill(&mut store, 8, 16).unwrap();
+        assert_eq!(evicted(&mut store), [key(0)]);
+        store.begin_resize();
+        assert!(store.disowned.is_empty());
+        for _ in 0..4 {
+            store.check_ownership(2, false, |p| p.0 != 6);
+        }
+        store.check_ownership(2, true, |_| panic!("repeated a placement"));
+        // The mark belongs to this reservation even if the write
+        // completes after the scan. A filling slot stays protected.
+        fill(&mut store, 9, 16).unwrap();
+        assert_eq!(evicted(&mut store), [key(1)]);
+        store.filled(key(6));
+        fill(&mut store, 10, 16).unwrap();
+        assert_eq!(evicted(&mut store), [key(6)]);
+    }
+
+    #[test]
+    fn restored_blocks_take_their_recorded_slots() {
+        let mut store = Store::replay(store().config);
         let at = |extent, offset| Location { extent, offset };
         assert!(store.restore(key(0), at(1, 16), 16, 0, PlacementHash(0), Some(7)));
         assert!(store.restore(key(1), at(0, 8), 5, 1, PlacementHash(0), None));
@@ -1011,6 +1145,7 @@ mod tests {
         assert!(!store.restore(key(3), at(0, 4), 8, 3, PlacementHash(0), None));
         assert!(!store.restore(key(4), at(1, 16), 16, 4, PlacementHash(0), None));
         assert!(!store.restore(key(5), at(9, 0), 16, 5, PlacementHash(0), None));
+        let mut store = store.finish();
         assert_eq!(store.get(&key(0)).unwrap().verify, Some(7));
         store.verified(key(0));
         assert_eq!(store.get(&key(0)).unwrap().verify, None);

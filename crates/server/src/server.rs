@@ -208,22 +208,38 @@ pub async fn run_with(
             admin.origins(origins.clone());
             let node_config = config.cache.node_config();
             let opening = Instant::now();
-            // Recovery reads the slot table off the event loop, which
-            // answers health checks meanwhile.
-            let (dir, store) = (node.data_dir.clone(), node_config.store);
-            let (disk, recovery) =
-                tokio::task::spawn_blocking(move || Disk::open(Path::new(&dir), store))
-                    .await
-                    .map_err(io::Error::other)??;
-            let seconds = format!("{:.3}", opening.elapsed().as_secs_f64());
+            // Both disk I/O and the index rebuild leave the loop free for
+            // health probes. The recovered node moves to its owner once.
+            let id = NodeId(node.id);
+            let ring = config.ring();
+            let dir = node.data_dir.clone();
+            let (disk, mut recovered, records, table, index) =
+                tokio::task::spawn_blocking(move || {
+                    let (disk, recovery) = Disk::open(Path::new(&dir), node_config.store)?;
+                    let table = opening.elapsed();
+                    let building = Instant::now();
+                    let records = recovery.records.len();
+                    let recovered = Node::recover(
+                        id,
+                        ring,
+                        node_config,
+                        recovery.records,
+                        recovery.metadata,
+                        recovery.purges,
+                    );
+                    Ok::<_, io::Error>((disk, recovered, records, table, building.elapsed()))
+                })
+                .await
+                .map_err(io::Error::other)??;
             log!(
                 Info,
                 "recovered the store",
                 node = node.id,
-                records = recovery.records.len(),
-                seconds = seconds
+                records = records,
+                table_seconds = format!("{:.3}", table.as_secs_f64()),
+                index_seconds = format!("{:.3}", index.as_secs_f64()),
+                seconds = format!("{:.3}", opening.elapsed().as_secs_f64())
             );
-            let id = NodeId(node.id);
             let me = config
                 .peers()
                 .into_iter()
@@ -233,14 +249,6 @@ pub async fn run_with(
                     ..peer
                 })
                 .expect("a node is in cluster.nodes");
-            let mut recovered = Node::recover(
-                id,
-                config.ring(),
-                node_config,
-                recovery.records,
-                recovery.metadata,
-                recovery.purges,
-            );
             // A node whose disk shows an earlier run forgot the changes it
             // had learned of then.
             if disk.run() > 1 {
@@ -248,14 +256,7 @@ pub async fn run_with(
             }
             let disk = Arc::new(disk);
             disk.start_journal();
-            let engine = NodeEngine::new(
-                recovered,
-                origins,
-                peers.clone(),
-                disk,
-                config.addresses(),
-                metrics.clone(),
-            );
+            let engine = NodeEngine::new(recovered, origins, peers.clone(), disk, metrics.clone());
             admin.recovered(engine.clone());
             let address = &config.addresses()[&id];
             let own = tokio::net::lookup_host(address.as_str())
@@ -1079,7 +1080,19 @@ async fn read(
     // The started response's head, which waits to go out with the body's
     // first bytes.
     let mut waiting: Option<ResponseHead> = None;
-    while let Some(event) = events.recv().await {
+    loop {
+        // A reset can arrive before any head. An orderly write-half close
+        // is legal HTTP and still expects a response.
+        let event = tokio::select! {
+            biased;
+            event = events.recv() => match event { Some(event) => event, None => break },
+            ready = connection.stream().ready(tokio::io::Interest::ERROR) => {
+                ready?;
+                return Err(connection.stream().take_error()?.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::ConnectionReset, "client socket closed")
+                }));
+            }
+        };
         match event {
             Event::Respond(head) => {
                 let response = answer(&head, method, presenting);
@@ -1167,7 +1180,7 @@ async fn read(
                 if let Err(Short::Destination(error)) = relayed {
                     // The client is gone, and needs none of the rest.
                     context.metrics.relay_cut(Side::Client);
-                    GatewayEngine::forwarded(&context.gateway, from, len, None);
+                    // Dropping the read cancels the remaining exchanges.
                     return Err(error);
                 }
                 let read_in_full = relayed.is_ok() && copied == first + body.unread();
@@ -1434,8 +1447,8 @@ async fn pass(
             .send_head(node, &forward, request.len, connection.request_id())
             .await
         {
-            Ok(connection) => {
-                opened = Some((node, connection));
+            Ok((connection, route)) => {
+                opened = Some((node, connection, route));
                 break;
             }
             Err(failure) => {
@@ -1450,7 +1463,7 @@ async fn pass(
             }
         }
     }
-    let Some((node, mut to_node)) = opened else {
+    let Some((node, mut to_node, route)) = opened else {
         let response = error(503, "ServiceUnavailable", "no storage node answered");
         connection.write_response(&response, false).await?;
         return Ok(listed.is_some());
@@ -1582,7 +1595,7 @@ async fn pass(
         context.metrics.relay_cut(Side::Node);
     }
     if complete && body_read && !node_closes {
-        peers.keep(node, to_node);
+        peers.keep(node, to_node, &route);
     }
     Ok(complete && body_read)
 }

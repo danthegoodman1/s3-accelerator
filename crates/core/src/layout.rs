@@ -36,7 +36,7 @@ impl Layout {
     /// The bytes block `index` holds of an object of `size` bytes.
     pub fn block_span(self, size: u64, index: u64) -> Range<u64> {
         let first = index * self.block_size;
-        first..(first + self.block_size).min(size)
+        first..first.saturating_add(self.block_size).min(size)
     }
 
     /// The blocks that hold bytes `first..=last`.
@@ -56,55 +56,54 @@ impl Layout {
 
     /// The chunk block `index` is placed by, or `None` for the home's region.
     fn chunk(self, size: u64, index: u64) -> Option<u64> {
-        let tail_start = size.saturating_sub(self.chunk_size());
-        let home = index < self.chunk_blocks || (index + 1) * self.block_size > tail_start;
+        let home = index < self.chunk_blocks || index >= self.tail_block(size);
         (!home).then_some(index / self.chunk_blocks)
+    }
+
+    fn tail_block(self, size: u64) -> u64 {
+        size.saturating_sub(self.chunk_size()) / self.block_size
     }
 
     /// The bytes of an object of `size` bytes that its home holds, as one
     /// range or two: chunk 0, and the blocks overlapping the final
     /// chunk-sized region.
     pub fn home_region(self, size: u64) -> Vec<Range<u64>> {
-        let mut ranges: Vec<Range<u64>> = Vec::new();
-        for index in (0..self.block_count(size)).filter(|&index| self.chunk(size, index).is_none())
-        {
-            let span = self.block_span(size, index);
-            match ranges.last_mut() {
-                Some(last) if last.end == span.start => last.end = span.end,
-                _ => ranges.push(span),
-            }
+        let tail = self.tail_block(size) * self.block_size;
+        if size == 0 {
+            Vec::new()
+        } else if tail <= self.chunk_size() {
+            std::iter::once(0..size).collect()
+        } else {
+            vec![0..self.chunk_size(), tail..size]
         }
-        ranges
     }
 
-    /// Bytes `first..=last` split into runs that share a placement, in
-    /// order.
+    /// Consecutive bytes sharing a placement. Jump directly to the next
+    /// boundary, even for a range starting deep inside a large object.
     pub fn runs(
         self,
         key: &ObjectKey,
         size: u64,
-        first: u64,
+        mut first: u64,
         last: u64,
-    ) -> Vec<(Placement<'_>, u64, u64)> {
-        let mut runs: Vec<(Option<u64>, u64, u64)> = Vec::new();
-        for index in self.blocks_covering(first, last) {
-            let chunk = self.chunk(size, index);
-            let span = self.block_span(size, index);
-            let (start, end) = (span.start.max(first), (span.end - 1).min(last));
-            match runs.last_mut() {
-                Some((run_chunk, _, run_end)) if *run_chunk == chunk => *run_end = end,
-                _ => runs.push((chunk, start, end)),
+    ) -> impl Iterator<Item = (Placement<'_>, u64, u64)> {
+        let tail = self.tail_block(size) * self.block_size;
+        let chunk = self.chunk_size();
+        let end = last.saturating_add(1).min(size);
+        std::iter::from_fn(move || {
+            if first >= end {
+                return None;
             }
-        }
-        runs.into_iter()
-            .map(|(chunk, start, end)| {
-                let placement = match chunk {
-                    None => Placement::Home(key),
-                    Some(chunk) => Placement::Chunk(key, chunk),
-                };
-                (placement, start, end)
-            })
-            .collect()
+            let start = first;
+            let placement = self.placement(key, size, start / self.block_size);
+            let boundary = match placement {
+                Placement::Chunk(_, i) => ((i + 1) * chunk).min(tail),
+                Placement::Home(_) if tail > chunk && start < chunk => chunk,
+                Placement::Home(_) => size,
+            };
+            first = boundary.min(end);
+            Some((placement, start, first - 1))
+        })
     }
 }
 
@@ -154,7 +153,6 @@ mod tests {
         let layout = Layout::new(10, 4);
         let runs: Vec<(Option<u64>, u64, u64)> = layout
             .runs(&key(), 125, 5, 124)
-            .into_iter()
             .map(|(placement, first, last)| {
                 let chunk = match placement {
                     Placement::Home(_) => None,

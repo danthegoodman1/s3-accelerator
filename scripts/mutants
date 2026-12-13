@@ -59,6 +59,86 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("a full hit rate hides first-use checksum checks",
+     [("crates/load/src/report.rs", "if verified > 0.0 {", "if false {")]),
+    ("a large hit waits for a worker before sending cached bytes",
+     [(NODE_ENGINE, "if disk.cached(*offset, first) {", "if false && disk.cached(*offset, first) {")]),
+    ("a cold prefix blocks the node event loop",
+     [(NODE_ENGINE, "if disk.cached(*offset, first) {", "if true {")]),
+    ("a replay leaves restored extents free",
+     [(STORE, "false }); store }", "true }); store }")]),
+    ("a replay allocates a slot already occupied",
+     [(STORE, "state.slots[(offset / class.size) as usize].is_none()", "true")]),
+    ("an ownership scan scores the whole store on one tick",
+     [(STORE, "entries.by_ref().take(limit)", "entries.by_ref()")]),
+    ("an unfinished scan evicts an owned block",
+     [(STORE, "if self.scan.is_some() {return None;}", "")]),
+    ("ownership marks apply before fallback ends",
+     [(STORE, "self.prioritize = expired;", "self.prioritize = true;")]),
+    ("a later write leaves an old expiry behind",
+     [(NODE, "self.changed_at.remove(&(old.at, key.clone()));", "")]),
+    ("a gateway skips the initial range offer",
+     [(GATEWAY, "let first_part = if !direct", "let first_part = if false && !direct")]),
+    ("an unnegotiated home prefix goes to an older gateway",
+     [(PROTOCOL, "first_part: match header(headers, FIRST_PART) { Some(_) => number(FIRST_PART)?, None => 0,",
+                 "first_part: match header(headers, FIRST_PART) { Some(_) => number(FIRST_PART)?, None => 1024,")]),
+    ("the home accepts an oversized range offer",
+     [(NODE, "&& first_part <= (self.config.read_ahead / 2).max(1)", "")]),
+    ("the home prefix has a different version",
+     [(GATEWAY, "if !range.answered_by(head) {", "if false {")]),
+    ("a short first part replaces the remaining cursor",
+     [(GATEWAY, "*self = range;", "")]),
+    ("the home plans an entire large hit",
+     [(NODE, "last - first >= self.config.read_ahead.max(1)", "false")]),
+    ("a streaming GET admits the whole body at its head",
+     [(NODE, "let blocks = (self.config.read_ahead / layout.block_size()).clamp(1, 64);",
+       "let blocks = layout.block_count(stream.size);")]),
+    ("a purge lets a stream repopulate later blocks",
+     [(NODE, "self.streams.retain(|_, stream| &stream.key != key);", "")]),
+    ("a server never schedules later stream writes",
+     [(NODE_ENGINE, "let next = this.node.next_admission(origin);", "let next = None;")]),
+    ("a cut response ignores read ahead on resume",
+     [(GATEWAY, "ahead.next += available.min(unasked);", "ahead.next += if ahead.tried.is_empty() {available.min(unasked)} else {unasked};")]),
+    ("a gateway misses an endpoint change",
+     [(GATEWAY_ENGINE, "self.gateway.on_routes_changed(now, node, remote);", "")]),
+    ("a stale ring moves the endpoint back",
+     [(PEERS, "old.run > 0 && old.run >= route.run", "false")]),
+    ("an idle connection survives an endpoint change",
+     [(PEERS, "self.idle.borrow_mut().remove(&id);", "")]),
+    ("a busy connection returns to the old endpoint",
+     [(PEERS, "if !self.addresses.borrow().get(&node).is_some_and(|current| Self::same_endpoint(opened, current)) {return;}", "")]),
+    ("the gateway ignores client cancellation",
+     [(GATEWAY, "pub fn on_cancel(&mut self, id: ClientRequestId) {", "pub fn on_cancel(&mut self, id: ClientRequestId) { return;")]),
+    ("an abandoned client leaves its exchanges running",
+     [(GATEWAY_ENGINE, "engine.gateway.on_cancel(self.id);", "")]),
+    ("a timeout leaves the old exchange running",
+     [(GATEWAY, "if failure.is_none() { self.actions.push(Action::Cancel { id }); }", "")]),
+    ("a warm check from before the write restores old headers",
+     [(NODE, "changed.next <= check", "changed.at <= sent")]),
+    ("later readers inherit an earlier error",
+     [(NODE, "w.next_origin <= origin", "w.arrived <= self.origins[&origin].sent")]),
+    ("a new gateway discards age older than its uptime",
+     [(GATEWAY, "validated: Validated::at(sent, meta.age),", "validated: Validated::at(sent, meta.age.min(sent.0)),")]),
+    ("TTL validation depends on the byte tag",
+     [(NODE, "let request = Request::head(key.clone()); let purpose = Purpose::Revalidate",
+             "let request = Request {if_none_match: Some(meta.etag.clone()), ..Request::head(key.clone())}; let purpose = Purpose::Revalidate"),
+      (NODE, "(200, Some(fresh)) => {", "(304, _) => *validated = Validated::at(sent, 0), (200, Some(fresh)) => {")]),
+    ("purge confirmations ignore the generation",
+     [(NODE, "generation != pending.generation || !nodes.remove(&node)", "!nodes.remove(&node)")]),
+    ("a new peer pins a retired slot",
+     [(NODE, "if !entry.purged() && ((entry.state", "if ((entry.state")]),
+    ("a local read pins a retired slot",
+     [(NODE, ".filter(|entry| !entry.purged())", "")]),
+    ("recovery skips outstanding erasures",
+     [(DISK, "disk.erase(location, len)?;", "")]),
+    ("log compaction destroys the original before publication",
+     [(DISK, '*file = replace_file(dir, "purges", &log)?;', 'file.set_len(0)?; *file = replace_file(dir, "purges", &log)?;')]),
+    ("the journal loses a purge tombstone",
+     [(NODE_ENGINE, "node::Action::Forget { key } => self.save(&key, None),", "node::Action::Forget { .. } => (),")]),
+    ("a changed slab inherits a clean mark",
+     [(DISK, "header.trusted_from.filter(|_| intact)", "header.trusted_from")]),
+    ("journal failures do not close the barrier",
+     [(DISK, "if progress.failures != 0 {", "if false {")]),
     (
         "fill accepts any version",
         [
@@ -72,7 +152,7 @@ MUTANTS = [
     ),
     (
         "ttl metadata served past its age",
-        [(NODE, "Freshness::Ttl(ttl) => validated.0 + ttl >= arrived.0,", "Freshness::Ttl(_) => true,")],
+        [(NODE, "Freshness::Ttl(ttl) => validated.age(arrived) <= ttl,", "Freshness::Ttl(_) => true,")],
     ),
     (
         "doorkeeper admits on the first read",
@@ -102,8 +182,8 @@ MUTANTS = [
     ),
     (
         "revalidation keeps the old metadata",
-        [(NODE, "(200, Some(fresh)) => {\n                *meta = fresh;\n                *validated = sent;\n            }",
-          "(200, Some(_)) => *validated = sent,")],
+        [(NODE, "(200, Some(fresh)) => {\n                *meta = fresh;\n                *validated = Validated::at(sent, 0);\n            }",
+          "(200, Some(_)) => *validated = Validated::at(sent, 0),")],
     ),
     (
         "concurrent first reads fetch separately",
@@ -151,7 +231,7 @@ MUTANTS = [
     (
         "fallback outside the fallback window",
         [(NODE, "if self.now >= *until {\n            return None;\n        }", ""),
-         (NODE, "self.previous = None;\n            // Blocks placed elsewhere", "// Blocks placed elsewhere")],
+         (NODE, "self.previous = None;", "")],
     ),
     (
         "owned blocks are evicted before disowned ones",
@@ -181,6 +261,18 @@ MUTANTS = [
         "blocks from a previous owner wait for the doorkeeper",
         [(NODE, "let skip_doorkeeper = leased || peer.is_some() || prefetch;",
                 "let skip_doorkeeper = leased || prefetch;")],
+    ),
+    (
+        "a rejoining node waits for a packet to restart its probes",
+        [(MEMBERSHIP, "if runtime.rejoined {", "if false && runtime.rejoined {")],
+    ),
+    (
+        "renaming a down member brings it back to life",
+        [(MEMBERSHIP, "*down = peer;", "let _ = down; self.down.remove(&peer.id); self.up.insert(peer.id, peer);")],
+    ),
+    (
+        "a renewed node advertises its prior run",
+        [(MEMBERSHIP, "run: peer.run,", "run: if peer.id == self.me().id { 0 } else { peer.run },")],
     ),
     (
         "nodes never announce again to silent seeds",
@@ -218,11 +310,11 @@ MUTANTS = [
     ),
     (
         "disowned marks outlive their blocks",
-        [(STORE, "Some(entry) if entry.seq != seq || entry.queue == Queue::None => {}", "Some(entry) if entry.queue == Queue::None => {}")],
+        [(STORE, "Some(entry) if entry.seq != seq => {}", "")],
     ),
     (
         "a ring change leaves disowned marks",
-        [(STORE, "pub fn clear_disowned(&mut self) {\n        self.disowned.clear();\n    }", "pub fn clear_disowned(&mut self) {}")],
+        [(STORE, "self.disowned.clear();", "")],
     ),
     (
         "fill runs cross placements",
@@ -235,7 +327,7 @@ MUTANTS = [
     ),
     (
         "a previous home's metadata ages from when it arrived",
-        [(NODE, "let validated = Time(sent.0.saturating_sub(meta.age));", "let validated = sent;")],
+        [(NODE, "let validated = Validated::at(sent, meta.age);", "let validated = Validated::at(sent, 0);")],
     ),
     (
         "gossip addresses are learned only with a new ring",
@@ -309,7 +401,7 @@ MUTANTS = [
     ),
     (
         "a block write begins before a clear's sync",
-        [(DISK, "if *clears {\n                self.table.sync_data()?;\n                *clears = false;\n            }",
+        [(DISK, "if *clears {\n                self.sync_clears()?;\n                *clears = false;\n            }",
           "if *clears {\n                *clears = false;\n            }")],
     ),
     (
@@ -328,11 +420,11 @@ MUTANTS = [
     ),
     (
         "nodes store blocks they do not own",
-        [(NODE, "let owns = self.ring.owner(placement) == Some(self.id) || self.leased(placement);", "let owns = true;")],
+        [(NODE, "self.ring.owner(placement) == Some(self.id) || self.leased(placement)", "true")],
     ),
     (
         "gateway metadata used past the bucket's ttl",
-        [(GATEWAY, "cached.validated.0 + bucket_ttl >= arrived.0 && cached.received.0 + ttl >= arrived.0",
+        [(GATEWAY, "cached.validated.age(arrived) <= bucket_ttl && cached.received.0 + ttl >= arrived.0",
           "cached.received.0 + ttl >= arrived.0")],
     ),
     (
@@ -341,7 +433,7 @@ MUTANTS = [
     ),
     (
         "the proxying gateway keeps its entry after a write",
-        [(GATEWAY, "self.cache.written(key, now);", "let _ = (key, now);")],
+        [(GATEWAY, "self.cache.written(key, self.next_node_request);", "let _ = (key, now);")],
     ),
     (
         "an answer older than a write restores the gateway's entry",
@@ -620,7 +712,7 @@ MUTANTS = [
     ),
     (
         "a home's cut body resumes from its start",
-        [(GATEWAY, "let first = start + copied;", "let first = start;")],
+        [(GATEWAY, "next: start + copied,", "next: start,")],
     ),
     (
         "an early end cuts off the forward in progress",
@@ -648,8 +740,8 @@ MUTANTS = [
     ),
     (
         "a late reader joins a streaming body",
-        [(NODE, "if let Some(location) = self.admit(key, meta.size, block, false, true) {\n                self.write(location, origin, span.start - first, span.end - span.start);",
-          "self.track_in_flight(block, origin);\n            if let Some(location) = self.admit(key, meta.size, block, false, true) {\n                self.write(location, origin, span.start - first, span.end - span.start);")],
+        [(NODE, "if let Some(location) = self.admit_owned(&stream.key, stream.size, block, placement, false, true)",
+          "self.track_in_flight(block, origin); if let Some(location) = self.admit_owned(&stream.key, stream.size, block, placement, false, true)")],
     ),
     (
         "a fill spans more than a chunk",
@@ -674,8 +766,8 @@ MUTANTS = [
     (
         "a write marker leaves with its key's cache entry",
         [
-            (GATEWAY, "self.writes.insert(key.clone(), now);\n        self.remove(key);",
-             "self.writes.insert(key.clone(), now);\n        self.put(key.clone(), None);"),
+            (GATEWAY, "self.writes.insert(key.clone(), next);\n        self.remove(key);",
+             "self.writes.insert(key.clone(), next);\n        self.put(key.clone(), None);"),
             (GATEWAY, "let (_, oldest) = self.recency.pop_first().expect(\"over capacity\");",
              "let (_, oldest) = self.recency.pop_first().expect(\"over capacity\");\n            self.writes.remove(&oldest);"),
         ],
@@ -713,8 +805,8 @@ MUTANTS = [
           "        for event in expired { self.events.remove(&event); self.actions.push(Action::EventDone { event }); }")],
     ),
     (
-        "an event for the version the home holds drops it",
-        [(NODE, "&& meta.etag == *etag\n        {\n            return;\n        }", "&& meta.etag == *etag && false\n        {\n            return;\n        }")],
+        "an event for the same ETag leaves old headers",
+        [(NODE, "if self.policy(&key.bucket).freshness == Freshness::Immutable { return; }", "if true { return; }")],
     ),
     (
         "a home ignores an event another node passed on",
@@ -755,8 +847,8 @@ MUTANTS = [
     ),
     (
         "a replica never stores a leased placement's blocks",
-        [(NODE, "let owns = self.ring.owner(placement) == Some(self.id) || self.leased(placement);",
-                "let owns = self.ring.owner(placement) == Some(self.id);")],
+        [(NODE, "self.ring.owner(placement) == Some(self.id) || self.leased(placement)",
+                "self.ring.owner(placement) == Some(self.id)")],
     ),
     (
         "a kept upload is stored without the ETag check",
@@ -786,21 +878,19 @@ MUTANTS = [
     ),
     (
         "a purge an owner missed while down is never told again",
-        [(NODE, "self.pass_purge(&key, &nodes);", "let _ = nodes;")],
+        [(NODE, "self.pass_purge(&key);", "")],
     ),
     (
         "a restarted coordinator forgets its purges",
-        [(NODE, "false => node\n                    .purges\n                    .insert(key, (nodes.into_iter().collect(), Time::default())),",
-          "false => {\n                    let _ = (key, nodes);\n                    None\n                }")],
+        [(NODE, "for (key, nodes) in purges {", "for (key, nodes) in purges.into_iter().take(0) {")],
     ),
     (
         "a purge keeps the records of blocks being read",
-        [(NODE, "if entry.state == BlockState::Ready {\n                    let location = entry.location;\n                    self.actions.push(Action::Clear { location });",
-          "if entry.state == BlockState::Ready && !entry.pinned() {\n                    let location = entry.location;\n                    self.actions.push(Action::Clear { location });")],
+        [(NODE, "if entry.purged() { continue; } self.actions.push(Action::Retire", "if entry.purged() || entry.pinned() { continue; } self.actions.push(Action::Retire")],
     ),
     (
         "a purge tells nodes out of every ring",
-        [(NODE, ".filter(|&node| self.in_rings(node))", ".filter(|&node| node.0 < u64::MAX)")],
+        [(NODE, "if self.in_rings(node) {", "if true {")],
     ),
     (
         "a write shares a sync that began before it ended",
@@ -841,8 +931,8 @@ MUTANTS = [
     ),
     (
         "a table for other extents over the same slots is discarded",
-        [(DISK, "read_header(&table)?.filter(|header| same_slots(&header.config, &config))",
-          "read_header(&table)?.filter(|header| header.config == config)")],
+        [(DISK, "Some(header) if same_slots(&header.config, &config)",
+          "Some(header) if header.config == config")],
     ),
     (
         "a loopback pair takes any connection",
@@ -1050,7 +1140,7 @@ MUTANTS = [
     ),
     (
         "a gateway asks for every chunk at once",
-        [(GATEWAY, "let now = self.window(&mut runs, 0);", "let now: Vec<Run> = runs.drain(..).collect();")],
+        [(GATEWAY, "ahead.next += available.min(unasked);", "ahead.next += unasked;")],
     ),
     (
         "the read-ahead window never moves",
@@ -1095,8 +1185,7 @@ MUTANTS = [
     ),
     (
         "the metadata file is rewritten on the event loop",
-        [(NODE_ENGINE, "self.rewriting_metadata = true;\n                    self.work.rewrite = Some(entries);",
-                       "let _ = self.disk.rewrite_metadata(&entries);")],
+        [(NODE_ENGINE, "self.disk.journal(Entry::Rewrite { entries });", "let _ = self.disk.rewrite_metadata(&entries);")],
     ),
     (
         "a restart skips part of the slot table",
@@ -1134,8 +1223,7 @@ MUTANTS = [
     ),
     (
         "a corrupt block a purge freed is freed again",
-        [(NODE, "if self.store.get(&block).is_some() {\n            self.store.remove(block);\n            self.stats.corrupt_dropped += 1;\n            self.actions.push(Action::Clear { location });\n            self.unref(block.version);\n        }",
-                "self.store.remove(block);\n        self.actions.push(Action::Clear { location });\n        self.unref(block.version);")],
+        [(NODE, "if let Some(entry) = self.store.get(&block) { if !entry.purged() {", "if let Some(entry) = Some(self.store.get(&block).unwrap()) { if !entry.purged() {")],
     ),
     (
         "an event under way skips the home a new ring names",
@@ -1176,7 +1264,7 @@ MUTANTS = [
     ),
     (
         "one owner's window goes out as one part",
-        [(GATEWAY, "true => self.config.read_ahead / 2,", "true => u64::MAX,")],
+        [(GATEWAY, "true => (self.config.read_ahead / 2).max(1),", "true => u64::MAX,")],
     ),
     (
         "warmed blocks count as misses",
@@ -1194,12 +1282,12 @@ MUTANTS = [
     ),
     (
         "a change is forgotten before S3 requests sent earlier answer",
-        [(NODE, "let kept = self.config.fallback_window.max(self.config.origin_timeout);",
+        [(NODE, "let kept = self.config.fallback_window.max(self.config.origin_timeout).max(self.config.peer_timeout);",
                 "let kept = self.config.fallback_window;")],
     ),
     (
         "writes that overtake a metadata fetch starve its read",
-        [(NODE, "Some(meta) if superseded => {\n                    let shared = shared(&meta, sent, now);\n                    self.plan(request, &key, &meta, shared);\n                }",
+        [(NODE, "Some(meta) if superseded => {\n                    let shared = shared(&meta, Validated::at(sent, 0), now);\n                    self.plan(request, &key, &meta, shared);\n                }",
                 "Some(_) if superseded => self.serve(now, request),")],
     ),
     (
@@ -1208,7 +1296,7 @@ MUTANTS = [
     ),
     (
         "a window that holds the whole body goes out in halves",
-        [(GATEWAY, "let split = !runs.is_empty();\n        let dispatched", "let split = true;\n        let dispatched")],
+        [(GATEWAY, "let split = ahead.next <= ahead.last;", "let split = true;")],
     ),
     (
         "slot records are written on the event loop",
@@ -1216,7 +1304,7 @@ MUTANTS = [
     ),
     (
         "a block write skips the journal's earlier entries",
-        [(NODE_ENGINE, "disk.applied(issued);\n                disk.write(location, &bytes, move ||", "disk.write(location, &bytes, move ||")],
+        [(NODE_ENGINE, "disk.applied(issued)?;\n                disk.write(location, &bytes, move ||", "disk.write(location, &bytes, move ||")],
     ),
     (
         "readers of a block being written wait for its sync",

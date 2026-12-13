@@ -233,3 +233,24 @@ fn a_restarted_home_takes_no_metadata_from_before_it_restarted() {
         panic!("{failure}");
     }
 }
+
+/// Seed 40286. Node 3 renews its identity while probing node 2. Node 2
+/// leaves and never answers again. The old timers have been invalidated,
+/// so the last survivor needs a new probe before it can retire node 2.
+#[test]
+fn a_rejoining_node_probes_the_last_peer_even_when_it_goes_silent() {
+    let mut sim = Simulator::from_seed(40286);
+    for _ in 0..30_000 {
+        sim.step().unwrap();
+    }
+    assert_eq!(sim.node_ring(3), Some(vec![3]));
+}
+
+/// An interrupted first part used to replace the cursor of the full
+/// GET, stranding outstanding ranges or splicing them in the wrong order.
+#[test]
+fn a_cut_first_part_keeps_the_remaining_ranges_in_order() {
+    for seed in [3, 5, 308] {
+        Simulator::from_seed(seed).run().unwrap();
+    }
+}

@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 552" width="1100" height="552" role="img" aria-labelledby="title desc">
+  <title id="title">Time to first byte with default CPU idle settings</title>
+  <desc id="desc">With 16 connections, 4 KiB ranges have a p99 of 1.767 ms alone and 2.575 ms during 256 MiB transfers. Bulk reads deliver 74.4 Gb/s at 3.919 ms p99.</desc>
+  <rect width="1100" height="552" rx="16" fill="#f6f9fb"/>
+  <g font-family="DejaVu Sans, sans-serif" fill="#122e44">
+    <text x="30" y="43" font-size="26" font-weight="bold">Time to first byte with default CPU idle settings</text>
+    <text x="30" y="74" font-size="17" fill="#446077">One i4i.32xlarge storage node and one c6in.32xlarge client running the gateway. Times in milliseconds.</text>
+    <path d="M30 123H1070" stroke="#cbdae2"/>
+    <path d="M30 229H1070" stroke="#cbdae2"/>
+    <path d="M30 283H1070" stroke="#cbdae2"/>
+    <path d="M30 389H1070" stroke="#cbdae2"/>
+    <path d="M30 512H1070" stroke="#cbdae2"/>
+    <text x="30" y="110" font-size="16" font-weight="bold">Read</text>
+    <text x="300" y="110" font-size="16" text-anchor="end" font-weight="bold">Connections</text>
+    <text x="793" y="110" font-size="16" text-anchor="end" fill="#007466" font-weight="bold">p50, ms</text>
+    <text x="897" y="110" font-size="16" text-anchor="end" fill="#a0471a" font-weight="bold">p99, ms</text>
+    <text x="1068" y="110" font-size="16" text-anchor="end" font-weight="bold">Rate</text>
+    <path d="M346.0 123V511" stroke="#cbdae2" stroke-dasharray="4 4"/>
+    <text x="346" y="110" font-size="15" text-anchor="middle" fill="#446077">0</text>
+    <path d="M428.0 123V511" stroke="#446077" stroke-dasharray="4 4"/>
+    <text x="428" y="110" font-size="15" text-anchor="middle" fill="#446077" font-weight="bold">1</text>
+    <path d="M510.0 123V511" stroke="#cbdae2" stroke-dasharray="4 4"/>
+    <text x="510" y="110" font-size="15" text-anchor="middle" fill="#446077">2</text>
+    <path d="M592.0 123V511" stroke="#cbdae2" stroke-dasharray="4 4"/>
+    <text x="592" y="110" font-size="15" text-anchor="middle" fill="#446077">3</text>
+    <path d="M674.0 123V511" stroke="#cbdae2" stroke-dasharray="4 4"/>
+    <text x="674" y="110" font-size="15" text-anchor="middle" fill="#446077">4</text>
+    <text x="30" y="156" font-size="17" font-weight="bold">4 KiB range</text>
+    <text x="300" y="156" font-size="17" text-anchor="end" fill="#446077">1</text>
+    <path d="M445.0 150H481.1" stroke="#a2b8c7" stroke-width="5"/><circle cx="445.0" cy="150" r="7" fill="#007466"/><rect x="474.6" y="143.5" width="13" height="13" rx="1" fill="#a0471a"/>
+    <text x="793" y="156" font-size="17" text-anchor="end" fill="#007466" font-weight="bold">1.207</text>
+    <text x="897" y="156" font-size="17" text-anchor="end" fill="#a0471a" font-weight="bold">1.647</text>
+    <text x="1068" y="156" font-size="17" text-anchor="end">823/s</text>
+    <text x="30" y="209" font-size="17" font-weight="bold">4 KiB range</text>
+    <text x="300" y="209" font-size="17" text-anchor="end" fill="#446077">16</text>
+    <path d="M434.5 203H490.9" stroke="#a2b8c7" stroke-width="5"/><circle cx="434.5" cy="203" r="7" fill="#007466"/><rect x="484.4" y="196.5" width="13" height="13" rx="1" fill="#a0471a"/>
+    <text x="793" y="209" font-size="17" text-anchor="end" fill="#007466" font-weight="bold">1.079</text>
+    <text x="897" y="209" font-size="17" text-anchor="end" fill="#a0471a" font-weight="bold">1.767</text>
+    <text x="1068" y="209" font-size="17" text-anchor="end">15,052/s</text>
+    <text x="30" y="262" font-size="17" font-weight="bold">4–256 KiB</text>
+    <text x="300" y="262" font-size="17" text-anchor="end" fill="#446077">64</text>
+    <path d="M489.6 256H580.8" stroke="#a2b8c7" stroke-width="5"/><circle cx="489.6" cy="256" r="7" fill="#007466"/><rect x="574.3" y="249.5" width="13" height="13" rx="1" fill="#a0471a"/>
+    <text x="793" y="262" font-size="17" text-anchor="end" fill="#007466" font-weight="bold">1.751</text>
+    <text x="897" y="262" font-size="17" text-anchor="end" fill="#a0471a" font-weight="bold">2.863</text>
+    <text x="1068" y="262" font-size="17" text-anchor="end">35,428/s</text>
+    <text x="30" y="315" font-size="17" font-weight="bold">256 MiB</text>
+    <text x="300" y="315" font-size="17" text-anchor="end" fill="#446077">1</text>
+    <path d="M466.6 309H554.9" stroke="#a2b8c7" stroke-width="5"/><circle cx="466.6" cy="309" r="7" fill="#007466"/><rect x="548.4" y="302.5" width="13" height="13" rx="1" fill="#a0471a"/>
+    <text x="793" y="315" font-size="17" text-anchor="end" fill="#007466" font-weight="bold">1.471</text>
+    <text x="897" y="315" font-size="17" text-anchor="end" fill="#a0471a" font-weight="bold">2.548</text>
+    <text x="1068" y="315" font-size="17" text-anchor="end">1.061 GiB/s</text>
+    <text x="30" y="368" font-size="17" font-weight="bold">256 MiB</text>
+    <text x="300" y="368" font-size="17" text-anchor="end" fill="#446077">16</text>
+    <path d="M496.8 362H667.4" stroke="#a2b8c7" stroke-width="5"/><circle cx="496.8" cy="362" r="7" fill="#007466"/><rect x="660.9" y="355.5" width="13" height="13" rx="1" fill="#a0471a"/>
+    <text x="793" y="368" font-size="17" text-anchor="end" fill="#007466" font-weight="bold">1.839</text>
+    <text x="897" y="368" font-size="17" text-anchor="end" fill="#a0471a" font-weight="bold">3.919</text>
+    <text x="1068" y="368" font-size="17" text-anchor="end">8.663 GiB/s</text>
+    <text x="30" y="430" font-size="17" font-weight="bold">4 KiB range</text>
+    <text x="300" y="430" font-size="17" text-anchor="end" fill="#446077">16 shared</text>
+    <path d="M446.3 424H557.1" stroke="#a2b8c7" stroke-width="5"/><circle cx="446.3" cy="424" r="7" fill="#007466"/><rect x="550.6" y="417.5" width="13" height="13" rx="1" fill="#a0471a"/>
+    <text x="793" y="430" font-size="17" text-anchor="end" fill="#007466" font-weight="bold">1.223</text>
+    <text x="897" y="430" font-size="17" text-anchor="end" fill="#a0471a" font-weight="bold">2.575</text>
+    <text x="1068" y="430" font-size="17" text-anchor="end">4,050/s</text>
+    <text x="30" y="483" font-size="17" font-weight="bold">256 MiB</text>
+    <text x="300" y="483" font-size="17" text-anchor="end" fill="#446077">16 shared</text>
+    <path d="M453.5 477H563.7" stroke="#a2b8c7" stroke-width="5"/><circle cx="453.5" cy="477" r="7" fill="#007466"/><rect x="557.2" y="470.5" width="13" height="13" rx="1" fill="#a0471a"/>
+    <text x="793" y="483" font-size="17" text-anchor="end" fill="#007466" font-weight="bold">1.311</text>
+    <text x="897" y="483" font-size="17" text-anchor="end" fill="#a0471a" font-weight="bold">2.655</text>
+    <text x="1068" y="483" font-size="17" text-anchor="end">7.758 GiB/s</text>
+    <text x="30" y="538" font-size="15" fill="#446077">The last two rows share 16 connections. Each request draws a range or a whole object with weights of 128 to 1.</text>
+  </g>
+</svg>

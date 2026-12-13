@@ -9,16 +9,16 @@
 //! object changed sends the read back, and the gateway forgets the metadata
 //! and plans again.
 //!
-//! The response starts once every part has answered, and the parts' bodies
+//! The response starts once the first part answers, and the parts' bodies
 //! follow in order. If a body ends early, the gateway asks the next
 //! candidates for the rest of that version; if the object changed, or no
 //! node can serve the rest, the response ends early and the client retries.
 
-use crate::Time;
 use crate::layout::Layout;
 use crate::node::{BucketPolicy, Freshness, HotHint, ObjectMeta, RangeRead, Read};
 use crate::placement::{NodeId, Placement, PlacementHash, Ring, down_version};
 use crate::s3::{Answer, ContentRange, ETag, Method, ObjectKey, Request, ResponseHead, answer};
+use crate::{Time, Validated};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Stale retries after which a read goes to S3 directly, through the home,
@@ -46,9 +46,7 @@ pub struct Config {
     /// How long the gateway keeps metadata of immutable objects, in
     /// milliseconds, so a purge reaches it within that time.
     pub purge_window: u64,
-    /// Bytes of a response's body the gateway asks nodes for ahead of the
-    /// part it forwards, so a miss holds at most this much of each owner's
-    /// fill budget.
+    /// Outstanding range bytes per response, including the part in transit.
     pub read_ahead: u64,
     /// Milliseconds a node has to answer before the gateway asks the next
     /// rendezvous candidate.
@@ -93,6 +91,8 @@ pub enum Action {
     /// Drop the body of the node's response to `id`, which the client's
     /// response will not use.
     Discard { id: NodeRequestId },
+    /// Abort an unanswered exchange. A racing late answer is still safe.
+    Cancel { id: NodeRequestId },
     /// Fetch the ring from `node`, and pass it to `on_ring`.
     FetchRing { node: NodeId },
     /// Every node the ring names for a read failed: fetch the ring from a
@@ -127,6 +127,8 @@ pub struct Gateway {
     hot: BTreeMap<PlacementHash, (Vec<NodeId>, Time, usize)>,
     /// When the gateway last asked a node for its ring, until it arrives.
     fetching_ring: Option<Time>,
+    /// Limit requests to a peer that still advertises a stale route.
+    route_fetches: BTreeMap<NodeId, (u64, Time)>,
     /// Whether a node has answered the gateway. Until one does, the
     /// gateway asks the nodes it knows for a ring once a suspect window,
     /// last at `unheard_asked`.
@@ -150,21 +152,19 @@ struct Ahead {
     key: ObjectKey,
     etag: ETag,
     size: u64,
-    runs: VecDeque<Run>,
-}
-
-/// Bytes a run holds.
-fn run_len(&(_, first, last): &Run) -> u64 {
-    last - first + 1
+    next: u64,
+    last: u64,
+    /// A resumed home response avoids failed nodes across windows.
+    tried: Vec<NodeId>,
 }
 
 enum Stage {
     /// Planning has not started or is starting again.
     Planning,
     /// The home was asked, at `sent`.
-    Home { sent: Time },
-    /// Parts were sent to their owners; the response starts once all
-    /// have answered.
+    Home { sent: Time, order: u64 },
+    /// Parts were sent to their owners. The first answer in byte order
+    /// starts the response.
     Parts {
         head: ResponseHead,
         parts: VecDeque<NodeRequestId>,
@@ -212,6 +212,68 @@ enum What {
 }
 
 impl What {
+    /// Validate a partial response. A single-member home may return
+    /// the first range with metadata for a whole-object GET. In that
+    /// case the client gets the full head and a cursor for the rest.
+    fn accept_range(
+        &mut self,
+        layout: Layout,
+        head: &ResponseHead,
+        meta: Option<&ObjectMeta>,
+    ) -> Result<Option<(ResponseHead, Ahead)>, ()> {
+        let Self::Object(
+            Read::Object {
+                request,
+                first_part,
+                ..
+            },
+            _,
+        ) = self
+        else {
+            return self.answered_by(head).then_some(None).ok_or(());
+        };
+        if request.range.is_some() {
+            return Ok(None);
+        }
+        let len = *first_part;
+        let meta = meta.ok_or(())?;
+        if len == 0 || len >= meta.size || head.content_length != len {
+            return Err(());
+        }
+        let Answer::Body {
+            head: client,
+            first: 0,
+            last,
+        } = answer(request, &meta.etag, meta.size, &meta.headers)
+        else {
+            return Err(());
+        };
+        // Treat this as an ordinary range even on a short send. The
+        // whole-response retry path would replace the remaining cursor.
+        let range = Self::Range {
+            key: request.key.clone(),
+            etag: meta.etag.clone(),
+            size: meta.size,
+            runs: layout
+                .runs(&request.key, meta.size, 0, len - 1)
+                .map(|(placement, first, last)| (placement.hash(), first, last))
+                .collect(),
+        };
+        if !range.answered_by(head) {
+            return Err(());
+        }
+        let ahead = Ahead {
+            key: request.key.clone(),
+            etag: meta.etag.clone(),
+            size: meta.size,
+            next: len,
+            last,
+            tried: Vec::new(),
+        };
+        *self = range;
+        Ok(Some((client, ahead)))
+    }
+
     /// Whether a 206 carries exactly the bytes this part asked for.
     fn answered_by(&self, head: &ResponseHead) -> bool {
         match self {
@@ -269,6 +331,7 @@ impl Gateway {
             down_version: 0,
             down_fetched: None,
             fetching_ring: None,
+            route_fetches: BTreeMap::new(),
             heard: false,
             unheard_asked: None,
             actions: Vec::new(),
@@ -352,6 +415,24 @@ impl Gateway {
         self.actions.push(Action::FetchRing { node: from });
     }
 
+    /// A node reports a different route table without moving placements.
+    /// Some peers may be catching up. Keep ring discovery single-flight.
+    pub fn on_routes_changed(&mut self, now: Time, node: NodeId, revision: u64) {
+        if self
+            .route_fetches
+            .get(&node)
+            .is_some_and(|&(stamp, until)| stamp == revision && now < until)
+        {
+            return;
+        }
+        if self.fetching_ring.is_none() {
+            self.route_fetches
+                .insert(node, (revision, Time(now.0 + self.config.suspect_ttl)));
+            self.fetching_ring = Some(now);
+            self.actions.push(Action::FetchRing { node });
+        }
+    }
+
     /// A ring fetch failed: the next answer with another version, or the
     /// next read no node can serve, asks again.
     pub fn on_ring_failed(&mut self, now: Time) {
@@ -424,6 +505,33 @@ impl Gateway {
         self.plan(now, id);
     }
 
+    /// The destination has gone away. A forward already handed to the
+    /// caller owns its body. Never report it as progress or replace it.
+    pub fn on_cancel(&mut self, id: ClientRequestId) {
+        let Some(read) = self.reads.remove(&id) else {
+            return;
+        };
+        match read.stage {
+            Stage::Planning => {}
+            Stage::Home { .. } => {
+                if let Some((&part, _)) = self.parts.iter().find(|(_, part)| part.read == id) {
+                    self.abandon_parts([part]);
+                }
+            }
+            Stage::Parts { parts, .. } => self.abandon_parts(parts),
+            Stage::Streaming {
+                mut parts,
+                forwarding,
+                ..
+            } => {
+                if forwarding && let Some(current) = parts.pop_front() {
+                    self.parts.remove(&current);
+                }
+                self.abandon_parts(parts);
+            }
+        }
+    }
+
     /// A write this gateway passed to S3 succeeded at `now`: it forgets
     /// the key's metadata, and ignores answers to reads sent before. `via`
     /// is the node that took the write or heard of it from the gateway.
@@ -432,7 +540,7 @@ impl Gateway {
     /// metadata from before the write has expired.
     pub fn on_write(&mut self, now: Time, key: &ObjectKey, via: Option<NodeId>) {
         self.now = self.now.max(now);
-        self.cache.written(key, now);
+        self.cache.written(key, self.next_node_request);
         let home = self.ring.owner(Placement::Home(key).hash());
         if let Freshness::Ttl(ttl) = self.policy(&key.bucket).freshness
             && (via.is_none() || via != home)
@@ -446,13 +554,14 @@ impl Gateway {
     pub fn on_tick(&mut self, now: Time) {
         self.now = self.now.max(now);
         self.suspects.retain(|_, until| *until > now);
+        self.route_fetches.retain(|_, (_, until)| *until > now);
         self.detours.retain(|_, until| *until > now);
         self.hot.retain(|_, (_, until, _)| *until > now);
         let oldest = self
             .reads
             .values()
             .filter_map(|read| match read.stage {
-                Stage::Home { sent } => Some(sent),
+                Stage::Home { order, .. } => Some(order),
                 _ => None,
             })
             .min();
@@ -503,22 +612,35 @@ impl Gateway {
             self.actions.push(Action::Discard { id: from });
             return self.fail_over(now, from, Some(head), false);
         }
-        if head.status == 206 && !part.what.answered_by(&head) {
-            // The node sent other bytes than those asked for.
-            self.actions.push(Action::Discard { id: from });
-            return self.fail_over(now, from, Some(ResponseHead::status(502)), false);
-        }
+        let prefix = if head.status == 206 {
+            let Ok(prefix) = part
+                .what
+                .accept_range(self.config.layout, &head, meta.as_ref())
+            else {
+                self.actions.push(Action::Discard { id: from });
+                return self.fail_over(now, from, Some(ResponseHead::status(502)), false);
+            };
+            prefix
+        } else {
+            None
+        };
         part.answer = Some(head.clone());
         let id = part.read;
         let read = self.reads.get_mut(&id).expect("a part's read exists");
         match &read.stage {
-            Stage::Home { sent } => {
+            Stage::Home { sent, order } => {
                 if let Some(meta) = meta {
                     let (key, sent) = (read.request.key.clone(), *sent);
                     self.cache
-                        .insert(key, CachedMeta::new(meta, sent, now), sent);
+                        .insert(key, CachedMeta::new(meta, sent, now), *order);
                 }
-                self.start(id, head, VecDeque::from([from]));
+                if let Some((client, ahead)) = prefix {
+                    read.ahead = Some(ahead);
+                    self.start(id, client, VecDeque::from([from]));
+                    self.ask_ahead(id);
+                } else {
+                    self.start(id, head, VecDeque::from([from]));
+                }
             }
             Stage::Parts { .. } if head.status != 206 => {
                 // S3 refused the part: the client gets its answer, and
@@ -594,13 +716,13 @@ impl Gateway {
         };
         let id = part.read;
         let read = self.reads.get_mut(&id).expect("a part's read exists");
-        let Stage::Home { sent } = read.stage else {
+        let Stage::Home { sent, order } = read.stage else {
             unreachable!("only the home answers with metadata");
         };
         read.stage = Stage::Planning;
         let key = read.request.key.clone();
         let cached = CachedMeta::new(meta, sent, now);
-        self.cache.insert(key, cached.clone(), sent);
+        self.cache.insert(key, cached.clone(), order);
         self.plan_with(id, &cached.meta);
     }
 
@@ -649,11 +771,24 @@ impl Gateway {
         let stale = self.cache.take_stale(&key);
         let read = self.reads.get_mut(&id).expect("planned read exists");
         let request = read.request.clone();
-        read.stage = Stage::Home { sent: now };
+        read.stage = Stage::Home {
+            sent: now,
+            order: self.next_node_request,
+        };
+        let first_part = if !direct
+            && request.method == Method::Get
+            && request.range.is_none()
+            && self.ring.members().len() == 1
+        {
+            (self.config.read_ahead / 2).max(1)
+        } else {
+            0
+        };
         let read = Read::Object {
             request,
             stale,
             direct,
+            first_part,
         };
         let placement = Placement::Home(&key).hash();
         match self.target(placement, &[]) {
@@ -688,76 +823,67 @@ impl Gateway {
             Answer::Head(head) => return self.respond(id, head),
             Answer::Body { head, first, last } => (head, first, last),
         };
-        let mut runs: VecDeque<Run> = self.runs(&request.key, meta.size, first, last).into();
-        let now = self.window(&mut runs, 0);
-        let split = !runs.is_empty();
-        let dispatched =
-            self.dispatch_runs(id, &request.key, &meta.etag, meta.size, now, &[], split);
-        let Some(parts) = dispatched else {
-            let now = self.now;
-            self.find_ring(now);
+        let mut ahead = Ahead {
+            key: request.key,
+            etag: meta.etag.clone(),
+            size: meta.size,
+            next: first,
+            last,
+            tried: Vec::new(),
+        };
+        let Some(parts) = self.window(id, &mut ahead, last - first + 1) else {
+            self.find_ring(self.now);
             return self.respond(id, ResponseHead::status(503));
         };
         let read = self.reads.get_mut(&id).expect("planned read exists");
         read.stage = Stage::Parts { head, parts };
-        // With runs left, a read whose parts are all forwarded asks for
-        // more; without, it has asked for its whole body.
-        read.ahead = (!runs.is_empty()).then(|| Ahead {
-            key: request.key,
-            etag: meta.etag.clone(),
-            size: meta.size,
-            runs,
-        });
+        read.ahead = (ahead.next <= last).then_some(ahead);
     }
 
-    /// The runs to ask for next, from the front of `runs`, when `asked`
-    /// bytes are already asked for and not yet forwarded: up to the
-    /// read-ahead window, and at least one run when none is asked for.
-    fn window(&self, runs: &mut VecDeque<Run>, asked: u64) -> Vec<Run> {
-        let mut taken = Vec::new();
-        let mut total = asked;
-        while let Some(run) = runs.front() {
-            let len = run_len(run);
-            if total > 0 && total + len > self.config.read_ahead {
-                break;
-            }
-            total += len;
-            taken.push(runs.pop_front().expect("a run"));
+    /// Only materialize placements in the current window. The difference
+    /// between bytes left to forward and bytes left to plan is in flight.
+    fn window(
+        &mut self,
+        id: ClientRequestId,
+        ahead: &mut Ahead,
+        remaining: u64,
+    ) -> Option<VecDeque<NodeRequestId>> {
+        let unasked = ahead.last - ahead.next + 1;
+        let asked = remaining - unasked;
+        let available = self.config.read_ahead.max(1).saturating_sub(asked);
+        if available == 0 {
+            return Some(VecDeque::new());
         }
-        taken
+        let first = ahead.next;
+        ahead.next += available.min(unasked);
+        let split = ahead.next <= ahead.last;
+        let runs = self
+            .config
+            .layout
+            .runs(&ahead.key, ahead.size, first, ahead.next - 1)
+            .map(|(placement, start, end)| (placement.hash(), start, end))
+            .collect();
+        self.dispatch_runs(
+            id,
+            &ahead.key,
+            &ahead.etag,
+            ahead.size,
+            runs,
+            &ahead.tried,
+            split,
+        )
     }
 
     /// Asks for more of a streaming read's body as its window allows.
     fn ask_ahead(&mut self, id: ClientRequestId) {
-        let read = &self.reads[&id];
-        let Stage::Streaming {
-            parts, remaining, ..
-        } = &read.stage
-        else {
+        let read = self.reads.get_mut(&id).expect("a streaming read exists");
+        let Stage::Streaming { remaining, .. } = read.stage else {
             return;
         };
-        if *remaining == 0 {
-            return;
-        }
-        let asked: u64 = parts
-            .iter()
-            .filter_map(|part| match &self.parts.get(part)?.what {
-                What::Range { runs, .. } => Some(runs.iter().map(run_len).sum::<u64>()),
-                What::Object(..) => None,
-            })
-            .sum();
-        let Some(mut ahead) = self.reads.get_mut(&id).and_then(|read| read.ahead.take()) else {
+        let Some(mut ahead) = read.ahead.take() else {
             return;
         };
-        let runs = self.window(&mut ahead.runs, asked);
-        let split = !ahead.runs.is_empty();
-        let dispatched = match runs.is_empty() {
-            true => Some(VecDeque::new()),
-            false => {
-                let (key, etag, size) = (&ahead.key, &ahead.etag, ahead.size);
-                self.dispatch_runs(id, key, etag, size, runs, &[], split)
-            }
-        };
+        let dispatched = self.window(id, &mut ahead, remaining);
         let Some(dispatched) = dispatched else {
             return self.abort(id);
         };
@@ -765,20 +891,9 @@ impl Gateway {
         if let Stage::Streaming { parts, .. } = &mut read.stage {
             parts.extend(dispatched);
         }
-        if !ahead.runs.is_empty() {
+        if ahead.next <= ahead.last {
             read.ahead = Some(ahead);
         }
-    }
-
-    /// Bytes `first..=last` of an object of `size` bytes, as runs that
-    /// share a placement.
-    fn runs(&self, key: &ObjectKey, size: u64, first: u64, last: u64) -> Vec<Run> {
-        self.config
-            .layout
-            .runs(key, size, first, last)
-            .into_iter()
-            .map(|(placement, start, end)| (placement.hash(), start, end))
-            .collect()
     }
 
     /// Sends runs of a version's bytes to their targets, one part per run
@@ -798,20 +913,23 @@ impl Gateway {
         split: bool,
     ) -> Option<VecDeque<NodeRequestId>> {
         let most = match split {
-            true => self.config.read_ahead / 2,
+            true => (self.config.read_ahead / 2).max(1),
             false => u64::MAX,
         };
         let mut groups: Vec<(NodeId, Vec<Run>)> = Vec::new();
-        for run in runs {
-            let node = self.spread(run.0, tried)?;
-            match groups.last_mut() {
-                Some((target, runs))
-                    if *target == node
-                        && runs.iter().map(run_len).sum::<u64>() + run_len(&run) <= most =>
-                {
-                    runs.push(run)
+        for (placement, mut start, last) in runs {
+            let node = self.spread(placement, tried)?;
+            // A window may be smaller than one placement.
+            while start <= last {
+                let end = last.min(start.saturating_add(most - 1));
+                let run = (placement, start, end);
+                match groups.last_mut() {
+                    Some((target, runs)) if *target == node && end - runs[0].1 < most => {
+                        runs.push(run)
+                    }
+                    _ => groups.push((node, vec![run])),
                 }
-                _ => groups.push((node, vec![run])),
+                start = end + 1;
             }
         }
         let parts = groups
@@ -917,6 +1035,9 @@ impl Gateway {
         let Some(part) = self.parts.remove(&id) else {
             return;
         };
+        if failure.is_none() {
+            self.actions.push(Action::Cancel { id });
+        }
         if suspect {
             self.suspects
                 .insert(part.node, Time(now.0 + self.config.suspect_ttl));
@@ -1030,6 +1151,8 @@ impl Gateway {
     /// after `copied` bytes, from the same version.
     fn resume(&mut self, id: ClientRequestId, part: Part, copied: u64) {
         let answer = part.answer.expect("a forwarded part answered");
+        let mut tried = part.tried;
+        tried.push(part.node);
         let rest = match part.what {
             // Only a body of the bytes asked for can be resumed.
             What::Range { .. } if answer.status != 206 => None,
@@ -1058,16 +1181,20 @@ impl Gateway {
                     (206, Some(range)) => Some((range.first, range.size)),
                     _ => None,
                 };
-                answer.etag.clone().zip(span).map(|(etag, (start, size))| {
-                    let first = start + copied;
-                    let last = start + answer.content_length - 1;
-                    let runs = self.runs(&request.key, size, first, last);
-                    (request.key, etag, size, runs)
-                })
+                let Some((etag, (start, size))) = answer.etag.zip(span) else {
+                    return self.abort(id);
+                };
+                self.reads.get_mut(&id).expect("streaming read").ahead = Some(Ahead {
+                    key: request.key,
+                    etag,
+                    size,
+                    next: start + copied,
+                    last: start + answer.content_length - 1,
+                    tried,
+                });
+                return self.ask_ahead(id);
             }
         };
-        let mut tried = part.tried;
-        tried.push(part.node);
         let parts = rest.and_then(|(key, etag, size, runs)| {
             self.dispatch_runs(id, &key, &etag, size, runs, &tried, false)
         });
@@ -1108,8 +1235,7 @@ impl Gateway {
         }
     }
 
-    /// Stops waiting for a read's other parts; answered ones are dropped
-    /// now, the rest when they arrive.
+    /// Release answered parts and stop unanswered exchanges.
     fn abandon_parts_except(&mut self, id: ClientRequestId, keep: NodeRequestId) {
         let Some(read) = self.reads.get(&id) else {
             return;
@@ -1124,10 +1250,12 @@ impl Gateway {
 
     fn abandon_parts(&mut self, parts: impl IntoIterator<Item = NodeRequestId>) {
         for part in parts {
-            if let Some(part_state) = self.parts.remove(&part)
-                && part_state.answer.is_some()
-            {
-                self.actions.push(Action::Discard { id: part });
+            if let Some(state) = self.parts.remove(&part) {
+                self.actions.push(if state.answer.is_some() {
+                    Action::Discard { id: part }
+                } else {
+                    Action::Cancel { id: part }
+                });
             }
         }
     }
@@ -1146,14 +1274,14 @@ struct CachedMeta {
     meta: ObjectMeta,
     /// When the home confirmed the metadata with S3, or earlier: the
     /// gateway's request time less the metadata's age.
-    validated: Time,
+    validated: Validated,
     received: Time,
 }
 
 impl CachedMeta {
     fn new(meta: ObjectMeta, sent: Time, now: Time) -> CachedMeta {
         CachedMeta {
-            validated: Time(sent.0.saturating_sub(meta.age)),
+            validated: Validated::at(sent, meta.age),
             meta,
             received: now,
         }
@@ -1166,10 +1294,9 @@ struct MetadataCache {
     entries: BTreeMap<ObjectKey, Entry>,
     recency: BTreeMap<u64, ObjectKey>,
     next_use: u64,
-    /// When each key was last written through this gateway, while reads
-    /// sent before then may still be answered: their answers predate the
-    /// write, and are ignored. Capacity never evicts these.
-    writes: BTreeMap<ObjectKey, Time>,
+    /// First dispatch eligible to cache a response after each write.
+    /// Independent of LRU capacity and the resolution of the clock.
+    writes: BTreeMap<ObjectKey, u64>,
 }
 
 struct Entry {
@@ -1205,7 +1332,7 @@ impl MetadataCache {
         let fresh = match policy.freshness {
             Freshness::Immutable => cached.received.0 + purge_window >= arrived.0,
             Freshness::Ttl(bucket_ttl) => {
-                cached.validated.0 + bucket_ttl >= arrived.0 && cached.received.0 + ttl >= arrived.0
+                cached.validated.age(arrived) <= bucket_ttl && cached.received.0 + ttl >= arrived.0
             }
         };
         if !fresh {
@@ -1217,7 +1344,7 @@ impl MetadataCache {
 
     /// Stores metadata from the answer to a read sent at `sent`, unless a
     /// write or newer metadata superseded it.
-    fn insert(&mut self, key: ObjectKey, meta: CachedMeta, sent: Time) {
+    fn insert(&mut self, key: ObjectKey, meta: CachedMeta, sent: u64) {
         if self.writes.get(&key).is_some_and(|written| sent < *written) {
             return;
         }
@@ -1232,14 +1359,14 @@ impl MetadataCache {
         self.put(key, Some(meta));
     }
 
-    fn written(&mut self, key: &ObjectKey, now: Time) {
-        self.writes.insert(key.clone(), now);
+    fn written(&mut self, key: &ObjectKey, next: u64) {
+        self.writes.insert(key.clone(), next);
         self.remove(key);
     }
 
     /// Forgets writes that no read still in flight was sent before, given
-    /// the oldest read's send time.
-    fn forget_writes_before(&mut self, oldest: Option<Time>) {
+    /// the oldest outstanding home dispatch.
+    fn forget_writes_before(&mut self, oldest: Option<u64>) {
         match oldest {
             Some(oldest) => self.writes.retain(|_, written| *written > oldest),
             None => self.writes.clear(),
@@ -1406,6 +1533,31 @@ mod tests {
         assert_eq!(fetches(&mut gateway), 1);
     }
 
+    #[test]
+    fn a_new_gateway_preserves_age_from_before_startup() {
+        let mut gateway = gateway_holding(1);
+        gateway.config.default_policy.freshness = Freshness::Ttl(5_000);
+        let key = ObjectKey {
+            bucket: "b".into(),
+            key: "k".into(),
+        };
+        gateway.on_request(Time(10), ClientRequestId(1), Request::head(key.clone()));
+        let from = sends(&gateway.drain())[0];
+        gateway.on_node_metadata(
+            Time(11),
+            from,
+            ObjectMeta {
+                etag: ETag("old".into()),
+                size: 10,
+                headers: vec![],
+                age: 4_990,
+            },
+        );
+        gateway.drain();
+        gateway.on_request(Time(21), ClientRequestId(2), Request::head(key));
+        assert_eq!(sends(&gateway.drain()).len(), 1);
+    }
+
     /// An answer to a read sent before a write through the gateway never
     /// caches the key's metadata, even once other keys have taken the
     /// key's place in the cache.
@@ -1446,7 +1598,8 @@ mod tests {
         gateway.on_request(Time(0), ClientRequestId(1), Request::head(key("k")));
         let racing = home_read(gateway.drain()).expect("the home is asked");
         let home = gateway.ring().owner(Placement::Home(&key("k")).hash());
-        gateway.on_write(Time(1), &key("k"), home);
+        gateway.on_write(Time(0), &key("k"), home);
+        gateway.on_tick(Time(1));
         gateway.on_request(Time(2), ClientRequestId(2), Request::head(key("other")));
         let other = home_read(gateway.drain()).expect("the home is asked");
         let (head, meta) = answer("other");
@@ -1603,6 +1756,113 @@ mod tests {
         assert_eq!(finds(&mut gateway), 0);
     }
 
+    #[test]
+    fn a_home_prefix_must_match_the_offered_range_and_metadata() {
+        let key = ObjectKey {
+            bucket: "b".into(),
+            key: "k".into(),
+        };
+        let part = |first_part| {
+            What::Object(
+                Read::Object {
+                    request: Request::get(key.clone()),
+                    first_part,
+                    stale: None,
+                    direct: false,
+                },
+                Placement::Home(&key).hash(),
+            )
+        };
+        let layout = Layout::new(64, 1);
+        let meta = ObjectMeta {
+            etag: ETag("v1".into()),
+            size: 600,
+            headers: vec![],
+            age: 0,
+        };
+        let head = ResponseHead {
+            status: 206,
+            etag: Some(meta.etag.clone()),
+            content_length: 128,
+            content_range: Some(ContentRange {
+                first: 0,
+                last: 127,
+                size: 600,
+            }),
+            headers: vec![],
+        };
+        for len in [0, 127, 129] {
+            assert!(part(len).accept_range(layout, &head, Some(&meta)).is_err());
+        }
+        assert!(part(128).accept_range(layout, &head, None).is_err());
+        let mut bad = head.clone();
+        bad.etag = Some(ETag("other".into()));
+        assert!(part(128).accept_range(layout, &bad, Some(&meta)).is_err());
+        for (first, last, size) in [(0, 127, 601), (1, 128, 600), (0, 126, 600)] {
+            let mut bad = head.clone();
+            bad.content_range = Some(ContentRange { first, last, size });
+            assert!(part(128).accept_range(layout, &bad, Some(&meta)).is_err());
+        }
+        let mut prefix = part(128);
+        let (client, rest) = prefix
+            .accept_range(layout, &head, Some(&meta))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(prefix, What::Range { .. }));
+        assert_eq!(
+            (client.status, client.content_length, client.content_range),
+            (200, 600, None)
+        );
+        assert_eq!((rest.next, rest.last), (128, 599));
+    }
+
+    #[test]
+    fn a_short_home_response_resumes_in_bounded_windows() {
+        for (size, window, copied) in [(1 << 30, 64 << 20, 1 << 20), (1 << 40, 37, (1 << 39) + 3)] {
+            let mut gateway = gateway();
+            gateway.config.layout = Layout::new(1 << 20, 16);
+            gateway.config.read_ahead = window;
+            let id = ClientRequestId(1);
+            gateway.on_request(
+                Time(0),
+                id,
+                Request::get(ObjectKey {
+                    bucket: "b".into(),
+                    key: "k".into(),
+                }),
+            );
+            let home = sends(&gateway.drain())[0];
+            let failed = gateway.parts[&home].node;
+            let etag = ETag("\"v1\"".into());
+            let head = ResponseHead {
+                content_length: size,
+                etag: Some(etag.clone()),
+                ..ResponseHead::status(200)
+            };
+            gateway.on_node_response(Time(1), home, head, None, false);
+            gateway.drain();
+            gateway.on_forwarded(Time(2), home, copied);
+            let mut next = copied;
+            for action in gateway.drain() {
+                if let Action::Send {
+                    node,
+                    read: Read::Range(range),
+                    ..
+                } = action
+                {
+                    assert_ne!(node, failed);
+                    assert_eq!(range.etag, etag);
+                    assert_eq!(range.first, next);
+                    next = range.last + 1;
+                }
+            }
+            assert_eq!(next - copied, window);
+            assert_eq!(gateway.reads[&id].ahead.as_ref().unwrap().next, next);
+            gateway.on_cancel(id);
+            assert!(gateway.parts.is_empty());
+        }
+    }
+
     /// With one owner, a read-ahead window goes out as parts of at most half
     /// the window while more remains beyond it, so the next part is asked
     /// for while one streams; a body the window holds goes out whole.
@@ -1746,6 +2006,37 @@ mod tests {
                 len: last - first + 1,
             })
         );
+        gateway.on_cancel(client);
+        let releases = gateway.drain();
+        assert_eq!(releases.len(), parts.len() - 1);
+        assert!(releases.iter().all(|a| matches!(a, Action::Cancel { .. })));
+        gateway.on_forwarded(Time(4), parts[0], last - first + 1);
+        assert!(gateway.drain().is_empty());
+        assert!(gateway.is_idle());
+    }
+
+    #[test]
+    fn cancellation_and_timeout_release_unanswered_exchanges() {
+        for timeout in [false, true] {
+            let mut gateway = gateway();
+            let key = ObjectKey {
+                bucket: "b".into(),
+                key: "k".into(),
+            };
+            let id = ClientRequestId(1);
+            gateway.on_request(Time(0), id, Request::get(key));
+            let part = sends(&gateway.drain())[0];
+            if timeout {
+                gateway.on_tick(Time(1001));
+            }
+            gateway.on_cancel(id);
+            let actions = gateway.drain();
+            assert!(actions.contains(&Action::Cancel { id: part }));
+            assert!(gateway.is_idle());
+            gateway.on_forwarded(Time(1002), part, 0);
+            gateway.on_node_response(Time(1003), part, ResponseHead::status(200), None, false);
+            assert_eq!(gateway.drain(), [Action::Discard { id: part }]);
+        }
     }
 
     /// A node answers a part with other bytes than it asked for, as a node

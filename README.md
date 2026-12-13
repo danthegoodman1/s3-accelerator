@@ -1,6 +1,6 @@
 # s3-accelerator
 
-A per-zone NVMe read cache for S3 that serves hits in under a millisecond, replicates hot objects, and stays warm when the cluster resizes.
+A per-zone NVMe read cache for S3 that replicates hot objects and stays warm when the cluster resizes.
 
 Clients keep their S3 SDKs and point them at the cache. S3 stays the source of truth.
 
@@ -30,6 +30,17 @@ Clients keep their S3 SDKs and point them at the cache. S3 stays the source of t
 
 ## Performance
 
+One EC2 storage node served **74.4 Gb/s** of warm 256 MiB objects on a 75 Gb/s link. With 16 concurrent reads, time to first byte was **1.839 ms at p50 and 3.919 ms at p99**. With default CPU idle settings, 4 KiB ranges reached 15,052 reads/s with 1.767 ms p99. Sharing the connections with large downloads raised range p99 to 2.575 ms.
+
+![First-byte latency and throughput for short ranges, whole objects and a mixed workload on EC2](docs/first-byte.svg)
+
+With a [10 µs CPU idle latency request](BENCHMARKS.md#cpu-idle-latency) on both hosts, 16 connections served **42,446 reads/s at 0.451 ms p99** for 4 KiB ranges. With large downloads sharing the connections, range p99 was 2.431 ms.
+
+See the [EC2 results and setup](BENCHMARKS.md#warm-reads-on-ec2), [local hits](BENCHMARKS.md#local-time-to-first-byte) and [core planning and recovery costs](BENCHMARKS.md#bounded-planning-and-recovery). The EC2 measurements cover one pair of hosts with plaintext connections. Host placement and network load can change latency.
+
+<details>
+<summary>Earlier 192-member scale test against S3</summary>
+
 ![Two tests over time: 256 MiB objects and 4 KiB ranges, each with every storage node host's throughput, reads per second and block hit rate, and every client host's time to first byte](docs/scale-test.png)
 
 *Top: 256 MiB objects. Each storage host sends about 170 Gb/s, and first byte stays near 1.7 ms. Bottom: 4 KiB ranges at 1.84 million reads a second, with first byte under 1 ms. Each line is one storage host, or in the latency panels, one client host.*
@@ -54,7 +65,9 @@ Small objects are 4 to 256 KiB. Connections are per client.
 - **Misses** run at 78 to 100% of S3's own speed.
 - **Hosts vary.** Two identical fleets launched the same day differed up to fourfold. See [Tuning](#tuning).
 
-`loadtest/plans/scale.toml` reruns the test.
+[`loadtest/plans/scale.toml`](loadtest/plans/scale.toml) reruns this scale test.
+
+</details>
 
 ## Quick start
 
@@ -120,18 +133,26 @@ sequenceDiagram
   participant S as S3
   C->>G: GET /bucket/key (SigV4)
   G->>G: check signature and grants
-  alt metadata cached
-    G->>O: blocks of chunk 3, If-Match etag
-  else first read
-    G->>H: metadata and the head or tail bytes
-    H->>S: GET (once, for every waiting reader)
-    S-->>H: metadata and bytes
-    H-->>G: metadata and bytes
-    G->>O: blocks of chunk 3, If-Match etag
+  alt first fetch from S3
+    G->>H: original request
+    H->>S: GET for the waiting readers
+    S-->>H: metadata and streaming body
+    H-->>G: relay bytes and admit complete blocks in batches
+    G-->>C: streaming response
+  else object already known
+    opt gateway needs metadata
+      G->>H: request
+      H-->>G: metadata, plus the first part for a single-node GET
+    end
+    loop while the client is reading
+      G->>O: ranges in the available window, If-Match ETag
+      O-->>G: cached blocks (sendfile)
+      G-->>C: next bytes in order (splice)
+    end
   end
-  O-->>G: blocks (sendfile)
-  G-->>C: response (splice)
 ```
+
+A home can answer a small request directly. For larger known reads, the gateway keeps up to 64 MiB in outstanding ranges by default, including the part it forwards. On a one-node deployment the home can send the first 32 MiB of a large GET with its metadata, saving a round trip. These bytes count against the window. The same limit applies after a short response. The client starts receiving bytes as soon as its first part answers. A disconnect cancels outstanding exchanges for that client.
 
 ### Partitioning
 
@@ -176,7 +197,7 @@ sequenceDiagram
   N-->>G: blocks
 ```
 
-A node sent `SIGUSR1` leaves the ring, keeps serving its old blocks for the window, then exits. A restarted node keeps its place and its disk, so rolling deploys keep the cache warm.
+A node sent `SIGUSR1` leaves the ring, keeps serving its old blocks for the window, then exits. A restarted node keeps its place and its disk, so rolling deploys keep the cache warm. A changed port propagates without moving blocks. The first upgrade from a slot table without a slab identity verifies existing blocks on first use.
 
 ### Hot-key replication
 
@@ -223,7 +244,7 @@ Set `admit_on_first_read = true` on a bucket that is nearly always reread, such 
 - Blocks are keyed by ETag, so a response never mixes two versions of an object.
 - Every fill after an object's first carries `If-Match`.
 - Writes go through the object's home, so a gateway sees its own writes.
-- Freshness is set per bucket: `immutable = true` never revalidates, and `ttl_ms` revalidates after that age. S3 event notifications can invalidate entries as objects change.
+- Immutable buckets skip revalidation. For mutable buckets, the home refreshes headers with a HEAD at `ttl_ms` expiry even when the ETag is unchanged. S3 events invalidate the home’s metadata. Existing gateway entries still follow their TTL.
 - 404s are never cached, and versioned reads go straight to S3.
 
 ## Operator guide
@@ -364,7 +385,7 @@ Keep the default when latency matters. Set `0` for batch jobs that want the last
 
 **Equal weights.** Give every node the same weight when you can. Nodes then rank keys by hash alone, which saved a tenth of each storage host's CPU in the scale test.
 
-**Hosts vary.** Load-test a new fleet before trusting it. In our tests, one fleet ran at a quarter of another identical fleet's speed. Compare hosts with each other and replace outliers. The load test's report shows each host's CPU, network, retransmissions and dropped packets. `ethtool -S` shows a network card's `allowance_exceeded` counters.
+**Hosts vary.** Load-test a new fleet before trusting it. In our tests, one fleet ran at a quarter of another identical fleet's speed. Compare hosts with each other and replace outliers. The load test's report shows each host's CPU, network, retransmissions and dropped packets. `ethtool -S` shows a network card's `allowance_exceeded` counters. [Check that reads are warm](loadtest/README.md#measure-warm-reads) after a restart. First-use checksum checks can affect latency even when every read hits. Measure short reads alongside large transfers to see how they share the network.
 
 **Gateway CPU.** A sidecar gateway shares its host with the application. At 6 million reads a second, the client hosts were 80% busy.
 
@@ -411,4 +432,4 @@ cargo run --release -p s3-accelerator-sim -- 0 --seeds 10000   # seeds 0 to 9,99
 
 ### Benchmarks and load tests
 
-`crates/bench` measures one machine. `loadtest/README.md` runs a cluster on EC2 against real S3. [BENCHMARKS.md](BENCHMARKS.md) records every run.
+[BENCHMARKS.md](BENCHMARKS.md) covers the local benchmarks and results. The [load test guide](loadtest/README.md) explains how to run a cluster on EC2 against real S3.

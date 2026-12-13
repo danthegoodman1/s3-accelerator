@@ -49,13 +49,15 @@ impl Object {
 #[derive(Clone, Debug)]
 struct State {
     since: u64,
-    etag: Option<ETag>,
+    revision: Option<usize>,
 }
 
 #[derive(Default)]
 pub struct Origin {
     history: BTreeMap<ObjectKey, Vec<State>>,
-    versions: BTreeMap<ETag, Object>,
+    // Header revisions can share a byte version (ETag).
+    revisions: Vec<Object>,
+    versions: BTreeMap<ETag, usize>,
     /// Each version's ETag by the hash nodes know it by.
     ids: BTreeMap<VersionId, ETag>,
     requests: u64,
@@ -89,9 +91,19 @@ impl Origin {
             head,
             tail,
         };
-        self.versions.insert(etag.clone(), object);
+        self.versions.insert(etag.clone(), self.revisions.len());
+        self.revisions.push(object);
         self.ids.insert(VersionId::of(key, &etag), etag.clone());
         self.record(now, key, Some(etag));
+    }
+
+    pub fn replace_headers(&mut self, now: u64, key: &ObjectKey, headers: Vec<(String, String)>) {
+        let mut object = self.current(key).expect("an existing object").clone();
+        object.headers = headers;
+        let tag = object.etag.clone();
+        self.versions.insert(tag.clone(), self.revisions.len());
+        self.revisions.push(object);
+        self.record(now, key, Some(tag));
     }
 
     pub fn delete(&mut self, now: u64, key: &ObjectKey) {
@@ -104,21 +116,24 @@ impl Origin {
         if states.last().is_some_and(|state| state.since == now) {
             states.pop();
         }
-        states.push(State { since: now, etag });
+        states.push(State {
+            since: now,
+            revision: etag.map(|tag| self.versions[&tag]),
+        });
     }
 
     pub fn current(&self, key: &ObjectKey) -> Option<&Object> {
         let state = self.history.get(key)?.last()?;
-        state.etag.as_ref().map(|etag| &self.versions[etag])
+        state.revision.map(|i| &self.revisions[i])
     }
 
     pub fn version(&self, etag: &ETag) -> Option<&Object> {
-        self.versions.get(etag)
+        self.versions.get(etag).map(|&i| &self.revisions[i])
     }
 
     /// The version nodes know by `id`.
     pub fn version_by_id(&self, id: VersionId) -> Option<&Object> {
-        self.ids.get(&id).map(|etag| &self.versions[etag])
+        self.ids.get(&id).and_then(|etag| self.version(etag))
     }
 
     /// Requests S3 has answered.
@@ -130,7 +145,7 @@ impl Origin {
     pub fn states_during(&self, key: &ObjectKey, from: u64, to: u64) -> Vec<Option<&Object>> {
         let states = self.history.get(key).map(Vec::as_slice).unwrap_or_default();
         let started = states.partition_point(|state| state.since <= from);
-        let object = |state: &State| state.etag.as_ref().map(|etag| &self.versions[etag]);
+        let object = |state: &State| state.revision.map(|i| &self.revisions[i]);
         let at_start = match started {
             0 => None,
             _ => object(&states[started - 1]),

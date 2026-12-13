@@ -147,7 +147,8 @@ impl Call {
     }
 }
 
-/// The calls in `path` that returned between `from` and `until`. Lines
+/// The calls in `path` that began between `from` and `until`. A client can
+/// receive the last bytes before strace logs a resumed send's return. Lines
 /// look like `PID TIME name(args) = result`, and a call another thread
 /// interrupted spans an `<unfinished ...>` line and a `<... name resumed>`
 /// line.
@@ -193,7 +194,7 @@ pub fn read_trace(path: &Path, from: f64, until: f64) -> Vec<Call> {
             .next()
             .and_then(|result| result.parse().ok())
             .unwrap_or(-1);
-        if time >= from && time <= until {
+        if start >= from && start <= until {
             calls.push(Call {
                 name: name.to_string(),
                 thread: pid.parse().unwrap_or_default(),

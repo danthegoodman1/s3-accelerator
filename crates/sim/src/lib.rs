@@ -423,7 +423,7 @@ impl Options {
         }
     }
 
-    fn gateway_config(&self) -> gateway::Config {
+    pub fn gateway_config(&self) -> gateway::Config {
         let node = self.node_config();
         gateway::Config {
             layout: node.layout,
@@ -463,6 +463,7 @@ impl Options {
                 max_slot: self.block_size,
             },
             doorkeeper_window: self.doorkeeper_window,
+            read_ahead: self.block_size * self.chunk_blocks * self.read_ahead_chunks,
             fill_budget: self.block_size * self.fill_budget_blocks,
             metadata_capacity: self.metadata_capacity,
             origin_timeout: self.origin_timeout,
@@ -623,11 +624,13 @@ enum Message {
     /// A purge a coordinator passes to a node, and the node's confirmation
     /// once the purge is durable.
     PurgeNotice {
+        generation: u64,
         from: usize,
         run: u64,
         key: ObjectKey,
     },
     PurgeConfirmed {
+        generation: u64,
         run: u64,
         key: ObjectKey,
         from: usize,
@@ -815,6 +818,9 @@ struct Attempt {
     client: usize,
     gateway: usize,
     sent: u64,
+    /// Snapshot at dispatch, so a later acknowledgement in the same tick
+    /// cannot strengthen or weaken the required history for this attempt.
+    acknowledged: Option<Acknowledged>,
 }
 
 /// A client's write through a gateway, until the client hears or gives up.
@@ -831,11 +837,10 @@ struct Change {
 }
 
 /// A write through a gateway that its client heard succeed: when S3
-/// applied it, when the client heard, and the gateway's ring version.
+/// applied it and the gateway's ring version.
 #[derive(Clone, Copy)]
 struct Acknowledged {
     applied: u64,
-    heard: u64,
     ring: u64,
 }
 
@@ -991,6 +996,8 @@ pub struct Simulator {
     /// metadata rather than blocks.
     peer_reads: BTreeMap<(usize, OriginRequestId), bool>,
     gateway_bodies: BTreeMap<(usize, NodeRequestId), Body>,
+    /// Independent accounting from the driver's send and release events.
+    ranges: BTreeMap<(usize, NodeRequestId), (ClientRequestId, u64)>,
     origin_bodies: BTreeMap<(usize, OriginRequestId), Body>,
     /// Scripted cuts: the next body a node sends, or S3 sends a node, that
     /// is longer than the given length ends there.
@@ -1159,6 +1166,7 @@ impl Simulator {
             node_requests: BTreeMap::new(),
             peer_reads: BTreeMap::new(),
             gateway_bodies: BTreeMap::new(),
+            ranges: BTreeMap::new(),
             origin_bodies: BTreeMap::new(),
             client_responses: BTreeMap::new(),
             cut_responses: BTreeMap::new(),
@@ -1281,6 +1289,12 @@ impl Simulator {
         self.notify(key);
     }
 
+    /// Simulate a metadata-only replacement with unchanged bytes and ETag.
+    pub fn replace_headers(&mut self, key: &ObjectKey, headers: Vec<(String, String)>) {
+        self.origin.replace_headers(self.now, key, headers);
+        self.notify(key);
+    }
+
     pub fn delete(&mut self, key: &ObjectKey) {
         self.origin.delete(self.now, key);
         self.notify(key);
@@ -1333,6 +1347,17 @@ impl Simulator {
     fn purged(&mut self, node: usize, key: &ObjectKey) -> Result<(), Failure> {
         let unsynced = self.disks[node].unsynced();
         self.disks[node].keep_appended(unsynced);
+        if self.disks[node]
+            .metadata
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .is_some_and(|(_, meta)| meta.is_some())
+        {
+            return Err(self.failure(format!(
+                "node {node} still records metadata after purging {key:?}"
+            )));
+        }
         let recorded = self.recorded_blocks_of(node, key);
         if recorded > 0 {
             return Err(self.failure(format!(
@@ -1512,6 +1537,13 @@ impl Simulator {
             node.on_write(now, key);
             self.drain_node(home.0 as usize)?;
         }
+        self.acknowledged.insert(
+            (gateway, key.clone()),
+            Acknowledged {
+                applied: self.now,
+                ring: self.gateways[gateway].ring().version(),
+            },
+        );
         self.gateways[gateway].on_write(now, key, Some(home));
         self.drain_gateway(gateway)
     }
@@ -1864,6 +1896,36 @@ impl Simulator {
         self.holding_forwards = true;
     }
 
+    /// Disconnect one scripted reader during a held forward. Other readers
+    /// sharing its body still have their own client and response events.
+    pub fn disconnect(&mut self, read: u64) -> Result<(), Failure> {
+        let (&(gateway, request), &attempt) = self
+            .gateway_requests
+            .iter()
+            .find(|(_, attempt)| self.attempts[attempt].request == read)
+            .expect("an active read");
+        let index = self
+            .held_forwards
+            .iter()
+            .position(|event| {
+                matches!(event,
+                    Event::Forwarded {gateway: g, request: r, ..} if (*g, *r) == (gateway, request)
+                )
+            })
+            .expect("a held forward");
+        self.held_forwards.remove(index);
+        self.gateway_requests.remove(&(gateway, request));
+        self.client_responses.remove(&(gateway, request));
+        self.attempts.remove(&attempt);
+        self.watched.remove(&read);
+        let pending = self.requests.remove(&read).expect("a pending read");
+        self.in_flight[pending.client] -= 1;
+        self.ranges
+            .retain(|&(g, _), (r, _)| g != gateway || *r != request);
+        self.gateways[gateway].on_cancel(request);
+        self.drain_gateway(gateway)
+    }
+
     /// Lets held forwards finish, and later ones run as usual.
     pub fn release_forwards(&mut self) {
         self.holding_forwards = false;
@@ -2196,6 +2258,7 @@ impl Simulator {
         let stranded = self.gateway_requests.len()
             + self.node_requests.len()
             + self.gateway_bodies.len()
+            + self.ranges.len()
             + self.origin_bodies.len()
             + self.client_responses.len()
             + self.held_forwards.len()
@@ -2476,6 +2539,7 @@ impl Simulator {
             client,
             gateway,
             sent,
+            acknowledged: self.acknowledged.get(&(gateway, read.key.clone())).copied(),
         };
         self.attempts.insert(attempt, entry);
         if self.trace {
@@ -2688,6 +2752,7 @@ impl Simulator {
                 },
             ) => {
                 self.gateways[gateway].on_hot(now, hot);
+                self.ranges.remove(&(gateway, id));
                 self.gateways[gateway].on_node_metadata(now, id, meta);
                 self.gateways[gateway].on_ring_version(now, NodeId(node as u64), version, down);
                 self.drain_gateway(gateway)
@@ -2700,6 +2765,7 @@ impl Simulator {
                 },
             ) => {
                 self.summary.retries += 1;
+                self.ranges.remove(&(gateway, id));
                 self.gateways[gateway].on_node_stale(now, id);
                 self.gateways[gateway].on_ring_version(now, NodeId(node as u64), version, down);
                 self.drain_gateway(gateway)
@@ -2714,6 +2780,7 @@ impl Simulator {
             }
             (Address::Gateway(gateway), Message::NodeRefused { id }) => {
                 self.summary.refused += 1;
+                self.ranges.remove(&(gateway, id));
                 self.gateways[gateway].on_node_unreachable(now, id);
                 self.drain_gateway(gateway)
             }
@@ -2759,17 +2826,38 @@ impl Simulator {
                 self.node(node).on_lease_report(now, placement, reads);
                 self.drain_node(node)
             }
-            (Address::Node(to), Message::PurgeNotice { from, run, key }) => {
+            (
+                Address::Node(to),
+                Message::PurgeNotice {
+                    from,
+                    run,
+                    key,
+                    generation,
+                },
+            ) => {
                 self.node(to).on_purge(now, &key, true);
                 self.drain_node(to)?;
                 self.purged(to, &key)?;
-                let confirmed = Message::PurgeConfirmed { run, key, from: to };
+                let confirmed = Message::PurgeConfirmed {
+                    run,
+                    key,
+                    from: to,
+                    generation,
+                };
                 self.send(Address::Node(to), Address::Node(from), confirmed);
                 Ok(())
             }
-            (Address::Node(node), Message::PurgeConfirmed { key, from, .. }) => {
+            (
+                Address::Node(node),
+                Message::PurgeConfirmed {
+                    key,
+                    from,
+                    generation,
+                    ..
+                },
+            ) => {
                 self.node(node)
-                    .on_purge_confirmed(now, &key, NodeId(from as u64));
+                    .on_purge_confirmed(now, &key, NodeId(from as u64), generation);
                 self.drain_node(node)
             }
             (Address::Node(node), Message::QueueEvent { message, key, etag }) => {
@@ -2945,7 +3033,6 @@ impl Simulator {
                     self.summary.gateway_writes += 1;
                     let heard = Acknowledged {
                         applied,
-                        heard: self.now,
                         ring: entry.ring,
                     };
                     let latest = self
@@ -3034,9 +3121,20 @@ impl Simulator {
                 if self.cancelled.remove(&(node, origin)) {
                     return Ok(());
                 }
+                let arrived = body.bytes.len() as u64;
                 self.origin_bodies.insert((node, origin), body);
                 self.node(node).on_origin_response(now, origin, head);
                 self.drain_node(node)?;
+                // The model delivers one frame, possibly short. Gather
+                // writes for each boundary it crosses before consuming it.
+                while self
+                    .node(node)
+                    .next_admission(origin)
+                    .is_some_and(|offset| offset < arrived)
+                {
+                    self.node(node).on_stream_progress(origin);
+                    self.drain_node(node)?;
+                }
                 if self.streaming.remove(&(node, origin)) {
                     self.started.insert((node, origin));
                 }
@@ -3130,7 +3228,36 @@ impl Simulator {
         }
         for action in self.gateways[gateway].drain() {
             match action {
-                gateway::Action::Send { node, id, read, .. } => {
+                gateway::Action::Send {
+                    node,
+                    id,
+                    read,
+                    request,
+                } => {
+                    // Include the space offered to the home until it
+                    // declines with metadata or the body is forwarded.
+                    let requested = match &read {
+                        Read::Range(range) => range.last - range.first + 1,
+                        Read::Object { first_part, .. } => *first_part,
+                        _ => 0,
+                    };
+                    if requested != 0 {
+                        self.ranges.insert((gateway, id), (request, requested));
+                        let outstanding: u64 = self
+                            .ranges
+                            .iter()
+                            .filter(|&(&(g, _), &(r, _))| g == gateway && r == request)
+                            .map(|(_, (_, len))| len)
+                            .sum();
+                        self.summary.peak_range_bytes =
+                            self.summary.peak_range_bytes.max(outstanding);
+                        let limit = self.options.block_size
+                            * self.options.chunk_blocks
+                            * self.options.read_ahead_chunks;
+                        if outstanding > limit.max(1) {
+                            return Err(self.failure(format!("gateway {gateway} requested {outstanding} bytes for {request:?} with a {limit}-byte window")));
+                        }
+                    }
                     let node = self.route(node.0 as usize, &read);
                     if self.trace {
                         eprintln!(
@@ -3207,7 +3334,13 @@ impl Simulator {
                 gateway::Action::Respond { request, head } => {
                     self.respond_to_client(gateway, request, head, Vec::new())?;
                 }
+                // A node may already be running the request. Let its
+                // reply race the cancellation and check late-body disposal.
+                gateway::Action::Cancel { id } => {
+                    self.ranges.remove(&(gateway, id));
+                }
                 gateway::Action::Discard { id } => {
+                    self.ranges.remove(&(gateway, id));
                     if self.gateway_bodies.remove(&(gateway, id)).is_none() {
                         return Err(
                             self.failure(format!("gateway {gateway} discarded {id:?} twice"))
@@ -3315,6 +3448,7 @@ impl Simulator {
                 .expect("a started response");
             self.respond_to_client(gateway, request, head, body)?;
         }
+        self.ranges.remove(&(gateway, from));
         self.gateways[gateway].on_forwarded(Time(self.now), from, bytes.len() as u64);
         self.drain_gateway(gateway)
     }
@@ -3510,13 +3644,21 @@ impl Simulator {
                 node::Action::Record { location, record } => {
                     self.disks[node].record(location, record);
                 }
+                node::Action::Retire { location, record } => {
+                    self.disks[node].retire(location, record.len)
+                }
                 node::Action::Clear { location } => self.disks[node].clear(location),
                 node::Action::Erase { location, len } => self.disks[node].erase(location, len),
                 node::Action::SavePurge { key, nodes } => {
                     self.disks[node].purges.push((key, nodes))
                 }
-                node::Action::PassPurge { node: to, key } => {
+                node::Action::PassPurge {
+                    node: to,
+                    key,
+                    generation,
+                } => {
                     let message = Message::PurgeNotice {
+                        generation,
                         from: node,
                         run,
                         key,
@@ -3819,6 +3961,7 @@ impl Simulator {
 
     fn answer(&mut self, attempt: u64, head: ResponseHead, body: Vec<u8>) -> Result<(), Failure> {
         let Attempt {
+            acknowledged,
             request,
             gateway,
             sent,
@@ -3905,10 +4048,7 @@ impl Simulator {
         let (current, since) = self.gateway_rings[gateway];
         // A read through the gateway that passed a write, sent once the
         // write succeeded, sees it while the gateway's ring stays the same.
-        // Clients send before a tick's messages arrive, so a read sent in
-        // the tick its client heard came first.
-        if let Some(write) = self.acknowledged.get(&(gateway, read.key.clone()))
-            && write.heard < sent
+        if let Some(write) = acknowledged
             && write.ring == current
             && since <= write.applied
         {
@@ -4086,6 +4226,8 @@ impl Simulator {
 /// A run's outcome. Two runs of one seed produce equal summaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
+    /// Maximum outstanding range bytes for a single client read.
+    pub peak_range_bytes: u64,
     pub seed: u64,
     pub ticks: u64,
     pub statuses: BTreeMap<u16, u64>,

@@ -518,3 +518,30 @@ fn a_read_across_two_placements_asks_each_previous_owner() {
     assert_eq!(head.status, 206);
     assert_eq!(sim.summary().origin_requests, requests);
 }
+
+/// Repeated notifications while gossip converges should produce a
+/// single fetch. A further move must still be observable immediately.
+#[test]
+fn address_updates_do_not_move_placements() {
+    use s3_accelerator_core::{
+        Time,
+        gateway::{Action, Gateway},
+    };
+    let ring = Ring::new(
+        1,
+        vec![Member {
+            id: NodeId(1),
+            weight: NonZeroU32::MIN,
+        }],
+    );
+    let mut gateway = Gateway::new(ring.clone(), Options::scenario().gateway_config());
+    gateway.on_routes_changed(Time(1), NodeId(1), 11);
+    gateway.on_routes_changed(Time(1), NodeId(1), 11);
+    assert_eq!(gateway.drain(), [Action::FetchRing { node: NodeId(1) }]);
+    gateway.on_ring(Time(2), ring.clone(), vec![]);
+    gateway.on_routes_changed(Time(3), NodeId(1), 11);
+    assert!(gateway.drain().is_empty());
+    gateway.on_routes_changed(Time(4), NodeId(1), 12);
+    assert_eq!(gateway.drain(), [Action::FetchRing { node: NodeId(1) }]);
+    assert_eq!(gateway.ring(), &ring);
+}

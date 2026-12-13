@@ -946,10 +946,36 @@ fn a_miss_within_the_read_ahead_window_stores_every_chunk() {
     sim.read(Request::head(key.clone())).unwrap();
     let (head, body) = sim.read(Request::get(key.clone())).unwrap();
     assert_eq!((head.status, body.len()), (200, 1_024));
+    assert_eq!(sim.summary().peak_range_bytes, 128);
     let before = sim.summary().origin_requests;
     let (head, _) = sim.read(Request::get(key.clone())).unwrap();
     assert_eq!(head.status, 200);
     assert_eq!(sim.summary().origin_requests, before);
+}
+
+/// A second gateway has no metadata. A known large GET on one member
+/// needs exactly the same number of reads as a gateway with metadata.
+#[test]
+fn a_home_returns_the_first_part_with_metadata() {
+    let mut options = Options::scenario();
+    options.nodes = 1;
+    options.gateways = 2;
+    options.chunk_blocks = 2;
+    options.read_ahead_chunks = 1;
+    options.immutable_admit_on_first_read = true;
+    let mut sim = Simulator::new(17, options);
+    let key = key(IMMUTABLE_BUCKET, "known");
+    sim.put(&key, 1024);
+    let (_, expected) = sim.read_through(0, Request::get(key.clone())).unwrap();
+    let before = sim.node_stats(0).reads;
+    let (head, body) = sim.read_through(1, Request::get(key)).unwrap();
+    assert_eq!(
+        (head.status, head.content_length, head.content_range),
+        (200, 1024, None)
+    );
+    assert_eq!(body, expected);
+    assert_eq!(sim.node_stats(0).reads - before, 16);
+    assert_eq!(sim.summary().peak_range_bytes, 128);
 }
 
 /// A home rewrites its metadata file, least recently used first, once the
@@ -1180,4 +1206,56 @@ fn a_gateway_whose_ring_names_only_gone_nodes_finds_the_ring() {
     let (head, body) = sim.read(Request::get(key)).unwrap();
     assert_eq!((head.status, body.len()), (200, 100));
     assert_eq!(sim.gateway_ring(0), [2]);
+}
+
+#[test]
+fn expiration_refreshes_headers_even_when_the_body_is_unchanged() {
+    let mut options = Options::scenario();
+    options.ttl = 100;
+    options.ttl_admit_on_first_read = true;
+    let mut sim = Simulator::new(1, options);
+    let key = key(TTL_BUCKET, "same-bytes");
+    sim.put(&key, 64);
+    let (initial, body) = sim.read(Request::get(key.clone())).unwrap();
+    for version in ["v2", "v3"] {
+        let headers = vec![
+            ("x-amz-meta-name".into(), version.into()),
+            ("content-type".into(), format!("application/{version}")),
+        ];
+        sim.replace_headers(&key, headers.clone());
+        for _ in 0..101 {
+            sim.step().unwrap();
+        }
+        let before = sim.summary().origin_requests;
+        let first = sim.start(Request::head(key.clone()));
+        let second = sim.start(Request::get(key.clone()));
+        assert_eq!(sim.finish(first).unwrap().0.headers, headers);
+        let (head, bytes) = sim.finish(second).unwrap();
+        assert_eq!(head.etag, initial.etag);
+        assert_eq!(head.headers, headers);
+        assert_eq!(bytes, body);
+        assert_eq!(sim.summary().origin_requests, before + 1);
+    }
+}
+
+#[test]
+fn disconnecting_one_reader_does_not_cancel_a_shared_fill() {
+    let mut sim = Simulator::new(1, Options::scenario());
+    let key = key(TTL_BUCKET, "share");
+    sim.put(&key, 2048);
+    sim.hold_forwards();
+    let a = sim.start(Request::get(key.clone()));
+    let b = sim.start(Request::get(key.clone()));
+    for _ in 0..1000 {
+        sim.step().unwrap();
+        if sim.held_forwards() == 2 {
+            break;
+        }
+    }
+    assert_eq!(sim.held_forwards(), 2);
+    sim.disconnect(a).unwrap();
+    sim.release_forwards();
+    let (head, bytes) = sim.finish(b).unwrap();
+    assert_eq!(head.status, 200);
+    assert_eq!(bytes, sim.origin().current(&key).unwrap().bytes(0..2048));
 }

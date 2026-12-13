@@ -75,20 +75,18 @@ fn an_event_its_home_missed_comes_back() {
     assert_reads_current(&mut sim, &key);
 }
 
-/// An event that comes after the home fetched the version it names, as
-/// for a write through the cache, changes nothing: the next read costs no
-/// S3 request.
+/// An event can change headers even when the ETag matches.
 #[test]
-fn an_event_for_the_version_the_home_holds_keeps_it() {
+fn an_event_for_the_current_tag_refreshes_headers_only() {
     let mut sim = Simulator::new(1, options());
     let key = key("k");
     cached(&mut sim, &key);
-    sim.hold_events();
-    sim.write_through(&key, 120).unwrap();
-    sim.read(Request::get(key.clone())).unwrap();
-    sim.release_events();
+    let headers = vec![("x-amz-meta-name".into(), "v2".into())];
+    sim.replace_headers(&key, headers.clone());
     sim.deliver_events().unwrap();
     let before = sim.summary().origin_requests;
     assert_reads_current(&mut sim, &key);
-    assert_eq!(sim.summary().origin_requests, before);
+    assert_eq!(sim.summary().origin_requests, before + 1);
+    let (head, _) = sim.read(Request::head(key)).unwrap();
+    assert_eq!(head.headers, headers);
 }

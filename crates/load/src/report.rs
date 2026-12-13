@@ -543,6 +543,18 @@ impl Metrics {
             |source: &str| node("s3accel_node_body_bytes_total", &[("source", source)]) / GIB;
         let (cache, s3, previous) = (bytes("cache"), bytes("s3"), bytes("previous_owner"));
         let served = cache + s3 + previous;
+        let verified = node("s3accel_node_verified_blocks_total", &[]);
+        if verified > 0.0 {
+            let corrupt = node(
+                "s3accel_node_verified_blocks_total",
+                &[("result", "corrupt")],
+            );
+            let _ = writeln!(
+                out,
+                "\n**Recovery checks.** The nodes checked {verified:.0} recovered blocks during this step, including warmup. \
+                 {corrupt:.0} failed verification. Even a 100% hit rate can include the cost of these checks."
+            );
+        }
         let _ = writeln!(
             out,
             "\nThe processes' own counts, from `/metrics` before and after the step:\n\n\
@@ -889,6 +901,28 @@ mod tests {
             2.0
         );
         assert_eq!(sum(&scrape, "process_open_fds", &[]), 40.0);
+    }
+
+    #[test]
+    fn warm_hit_reports_distinguish_recovery_checks_from_ordinary_hits() {
+        let before = parse_scrape(
+            "s3accel_node_reads_total 50\ns3accel_node_verified_blocks_total{result=\"intact\"} 6\n",
+        );
+        let after = parse_scrape(
+            "s3accel_node_reads_total 60\ns3accel_node_block_reads_total{result=\"hit\"} 10\ns3accel_node_verified_blocks_total{result=\"intact\"} 9\n",
+        );
+        let mut metrics = Metrics {
+            processes: vec![("node-0".into(), before, after.clone())],
+            started: vec![],
+        };
+        assert_eq!(metrics.block_hits(), "100.0%");
+        let mut out = String::new();
+        metrics.render(&mut out, 1.0);
+        assert!(out.contains("checked 3 recovered blocks"), "{out}");
+        metrics.processes[0].1 = after;
+        out.clear();
+        metrics.render(&mut out, 1.0);
+        assert!(!out.contains("Recovery checks"), "{out}");
     }
 
     #[test]
