@@ -126,3 +126,40 @@ fn damage_a_block(dir: &Path) {
     file.read_exact_at(&mut byte, offset).unwrap();
     file.write_all_at(&[!byte[0]], offset).unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_clean_mark_cannot_vouch_for_missing_or_replaced_bytes() {
+    LocalSet::new()
+        .run_until(async {
+            for change in ["missing", "truncated", "replaced"] {
+                let (port, origin) = start_origin().await;
+                let dir = data_dir();
+                let server = Server::start(port, &dir, GRANTS, IMMUTABLE).await;
+                warm(&server, &origin, &dir).await;
+                server.stop().await;
+                let path = dir.join("slabs");
+                let len = path.metadata().unwrap().len();
+                match change {
+                    "missing" => std::fs::remove_file(&path).unwrap(),
+                    "truncated" => std::fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_len(1)
+                        .unwrap(),
+                    "replaced" => {
+                        std::fs::rename(&path, dir.join("old")).unwrap();
+                        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let server = Server::start(port, &dir, GRANTS, IMMUTABLE).await;
+                let (status, body) = get(&server).await;
+                assert_eq!(status, 200);
+                assert!(body == object(), "{change}");
+                assert!(origin.requests.get() > 1, "{change}");
+                server.stop().await;
+            }
+        })
+        .await;
+}

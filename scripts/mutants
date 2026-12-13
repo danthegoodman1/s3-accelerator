@@ -59,6 +59,10 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("a changed slab inherits a clean mark",
+     [(DISK, "header.trusted_from.filter(|_| intact)", "header.trusted_from")]),
+    ("journal failures do not close the barrier",
+     [(DISK, "if progress.failures != 0 {", "if false {")]),
     (
         "fill accepts any version",
         [
@@ -309,7 +313,7 @@ MUTANTS = [
     ),
     (
         "a block write begins before a clear's sync",
-        [(DISK, "if *clears {\n                self.table.sync_data()?;\n                *clears = false;\n            }",
+        [(DISK, "if *clears {\n                self.sync_clears()?;\n                *clears = false;\n            }",
           "if *clears {\n                *clears = false;\n            }")],
     ),
     (
@@ -841,8 +845,8 @@ MUTANTS = [
     ),
     (
         "a table for other extents over the same slots is discarded",
-        [(DISK, "read_header(&table)?.filter(|header| same_slots(&header.config, &config))",
-          "read_header(&table)?.filter(|header| header.config == config)")],
+        [(DISK, "Some(header) if same_slots(&header.config, &config)",
+          "Some(header) if header.config == config")],
     ),
     (
         "a loopback pair takes any connection",
@@ -1216,7 +1220,7 @@ MUTANTS = [
     ),
     (
         "a block write skips the journal's earlier entries",
-        [(NODE_ENGINE, "disk.applied(issued);\n                disk.write(location, &bytes, move ||", "disk.write(location, &bytes, move ||")],
+        [(NODE_ENGINE, "disk.applied(issued)?;\n                disk.write(location, &bytes, move ||", "disk.write(location, &bytes, move ||")],
     ),
     (
         "readers of a block being written wait for its sync",

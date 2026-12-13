@@ -377,13 +377,10 @@ impl NodeEngine {
         };
         start(engine, work);
         let disk = engine.borrow().disk.clone();
-        let failures = disk.journal_failures();
         tokio::task::spawn_blocking(move || {
             // A purge whose log entry or erasures failed goes unconfirmed,
             // and its coordinator tells the node again.
-            if disk.applied(logged) > failures {
-                return Err(io::Error::other("the purge could not be logged or erased"));
-            }
+            disk.applied(logged)?;
             // The erased slots' bytes, then the records that no longer
             // name them.
             disk.sync_slabs()?;
@@ -519,8 +516,7 @@ impl NodeEngine {
                 let disk = this.disk.clone();
                 let saved = disk.issued();
                 tokio::task::spawn_blocking(move || {
-                    disk.applied(saved);
-                    if let Err(error) = disk.sync_metadata() {
+                    if let Err(error) = disk.applied(saved).and_then(|()| disk.sync_metadata()) {
                         log!(Warn, "syncing the metadata file failed", error = error);
                     }
                 });
@@ -539,7 +535,7 @@ impl NodeEngine {
     /// disk and marks its slot table clean. Call once idle.
     pub fn shut_down(engine: &SharedNode) -> io::Result<()> {
         let this = engine.borrow();
-        this.disk.applied(this.disk.issued());
+        this.disk.applied(this.disk.issued())?;
         this.disk.rewrite_metadata(&this.node.saved_metadata())?;
         this.disk.shut_down()
     }
@@ -872,8 +868,7 @@ fn start(engine: &SharedNode, work: Work) {
         let disk = engine.borrow().disk.clone();
         let erased = disk.issued();
         tokio::task::spawn_blocking(move || {
-            disk.applied(erased);
-            if let Err(error) = disk.sync_slabs() {
+            if let Err(error) = disk.applied(erased).and_then(|()| disk.sync_slabs()) {
                 log!(Warn, "syncing erased slots failed", error = error);
             }
         });
@@ -1278,7 +1273,7 @@ fn write(engine: &SharedNode, location: Location, bytes: Bytes) {
             let (disk, bytes) = (disk.clone(), bytes.clone());
             let (bytes_in, readable) = oneshot::channel::<()>();
             let writing = tokio::task::spawn_blocking(move || {
-                disk.applied(issued);
+                disk.applied(issued)?;
                 disk.write(location, &bytes, move || {
                     let _ = bytes_in.send(());
                 })

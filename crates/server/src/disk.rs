@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
@@ -224,6 +224,9 @@ impl Disk {
         let (slabs, table, mut metadata) = (open("slabs")?, open("slots")?, open("metadata")?);
         let mut purges = open("purges")?;
         refuse_memory_filesystems(&slabs)?;
+        // Extending a short file can manufacture a full slab of zeroes.
+        // Capture the original identity before fallocate changes it.
+        let original = slabs.metadata()?;
         // Every slot's space, so a full filesystem stops the start rather
         // than fills.
         let slabs_len = config.extent_size * u64::from(config.extents);
@@ -235,17 +238,27 @@ impl Disk {
         })?;
         let slots = config.extent_size * u64::from(config.extents) / config.min_slot;
         let table_len = HEADER_SIZE + slots * RECORD_SIZE;
-        let header = read_header(&table)?.filter(|header| same_slots(&header.config, &config));
-        let (records, trusted_from, last_run) = match header {
-            Some(header) => (
-                read_records(&table, slots)?,
-                header.trusted_from,
-                header.run,
-            ),
-            None => {
+        let header = read_header(&table)?;
+        let last_run = header.as_ref().map_or(0, |header| header.run);
+        let (records, trusted_from) = match header {
+            Some(header) if same_slots(&header.config, &config) => {
+                if original.len() == slabs_len && table.metadata()?.len() == table_len {
+                    let intact = header.slab == slab_stamp(&original, header.run);
+                    (
+                        read_records(&table, slots)?,
+                        header.trusted_from.filter(|_| intact),
+                    )
+                } else {
+                    // Forget incomplete records permanently, even across a
+                    // second clean restart. Metadata and purges are independent.
+                    table.set_len(HEADER_SIZE)?;
+                    (Vec::new(), None)
+                }
+            }
+            _ => {
                 table.set_len(0)?;
                 metadata.set_len(0)?;
-                (Vec::new(), None, 0)
+                (Vec::new(), None)
             }
         };
         table.set_len(table_len)?;
@@ -269,6 +282,7 @@ impl Disk {
                 config,
                 run,
                 trusted_from: None,
+                slab: 0,
             },
         )?;
         table.sync_data()?;
@@ -342,7 +356,7 @@ impl Disk {
         {
             let mut clears = self.clears.lock().expect("clears lock");
             if *clears {
-                self.table.sync_data()?;
+                self.sync_clears()?;
                 *clears = false;
             }
         }
@@ -446,20 +460,27 @@ impl Disk {
     }
 
     /// Waits until the journal has applied entry `number` and every entry
-    /// before it, and returns how many entries have failed so far.
-    pub fn applied(&self, number: u64) -> u64 {
+    /// before it. Failed clears cannot be repaired by a later successful
+    /// write. Keep the barrier closed until the next recovery.
+    pub fn applied(&self, number: u64) -> io::Result<()> {
         let progress = self.journal.progress.lock().expect("journal lock");
         let progress = self
             .journal
             .applied
             .wait_while(progress, |progress| progress.through < number)
             .expect("journal lock");
-        progress.failures
+        if progress.failures != 0 {
+            return Err(io::Error::other("disk journal failed, restart required"));
+        }
+        Ok(())
     }
 
-    /// How many journal entries have failed so far.
-    pub fn journal_failures(&self) -> u64 {
-        self.journal.progress.lock().expect("journal lock").failures
+    fn sync_clears(&self) -> io::Result<()> {
+        // A writer may have passed its barrier before another sync failed.
+        self.applied(0)?;
+        self.table.sync_data().inspect_err(|_| {
+            self.journal.progress.lock().expect("journal lock").failures += 1;
+        })
     }
 
     fn apply(&self, number: u64, entry: Entry) {
@@ -551,7 +572,7 @@ impl Disk {
     /// Makes the slot table's cleared records durable.
     pub fn sync_table(&self) -> io::Result<()> {
         let mut clears = self.clears.lock().expect("clears lock");
-        self.table.sync_data()?;
+        self.sync_clears()?;
         *clears = false;
         Ok(())
     }
@@ -593,14 +614,17 @@ impl Disk {
     /// Syncs everything and marks the table clean: this run's records are
     /// sound, and so are those it trusted when it started.
     pub fn shut_down(&self) -> io::Result<()> {
+        self.applied(self.issued())?;
         self.slabs.sync_data()?;
         self.sync_metadata()?;
+        self.sync_purges()?;
         self.table.sync_data()?;
         let trusted_from = Some(self.started_from.unwrap_or(self.run));
         let header = Header {
             config: self.config,
             run: self.run,
             trusted_from,
+            slab: slab_stamp(&self.slabs.metadata()?, self.run),
         };
         write_header(&self.table, &header)?;
         self.table.sync_data()
@@ -657,6 +681,25 @@ struct Header {
     config: StoreConfig,
     run: u64,
     trusted_from: Option<u64>,
+    slab: u64,
+}
+
+// The first 72 header bytes keep their original checksum and layout.
+// Old stores have zero padding here and verify their blocks on first use.
+// Binding the extension to the run also rejects a torn clean mark.
+fn slab_stamp(file: &std::fs::Metadata, run: u64) -> u64 {
+    let mut bytes = Vec::with_capacity(48);
+    for word in [
+        file.dev(),
+        file.ino(),
+        file.len(),
+        file.ctime() as u64,
+        file.ctime_nsec() as u64,
+        run,
+    ] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    xxh3_64(&bytes).max(1)
 }
 
 fn write_header(table: &File, header: &Header) -> io::Result<()> {
@@ -676,12 +719,13 @@ fn write_header(table: &File, header: &Header) -> io::Result<()> {
     }
     let check = xxh3_64(&bytes);
     bytes.extend_from_slice(&check.to_le_bytes());
+    bytes.extend_from_slice(&header.slab.to_le_bytes());
     table.write_all_at(&bytes, 0)
 }
 
 /// The table's header, or `None` if the file holds none this format reads.
 fn read_header(table: &File) -> io::Result<Option<Header>> {
-    let mut bytes = [0; 72];
+    let mut bytes = [0; 80];
     if table.metadata()?.len() < HEADER_SIZE {
         return Ok(None);
     }
@@ -702,6 +746,7 @@ fn read_header(table: &File) -> io::Result<Option<Header>> {
     Ok(Some(Header {
         config,
         run: word(5),
+        slab: word(8),
         trusted_from,
     }))
 }
@@ -1107,6 +1152,41 @@ mod tests {
             Some((key(), None))
         );
         assert_eq!(decode_entry(&bytes[first..bytes.len() - 1]), None);
+    }
+
+    #[test]
+    fn a_failed_clear_blocks_reuse_and_a_clean_mark() {
+        let dir = dir("failed-clear");
+        let (mut disk, _) = Disk::open(&dir, config()).unwrap();
+        let location = Location {
+            extent: 0,
+            offset: 0,
+        };
+        disk.write(location, &[7; 1000], || {}).unwrap().unwrap();
+        disk.record(location, record()).unwrap();
+        let writable = std::mem::replace(&mut disk.table, File::open(dir.join("slots")).unwrap());
+        let clear = disk.journal(Entry::Clear { location });
+        disk.table = writable;
+        assert!(disk.applied(clear).is_err());
+        let retry = disk
+            .applied(clear)
+            .and_then(|()| disk.write(location, &[9; 1000], || {}));
+        assert!(retry.is_err());
+        assert!(
+            disk.applied(disk.journal(Entry::Clear {
+                location: Location {
+                    extent: 1,
+                    offset: 0
+                }
+            }))
+            .is_err()
+        );
+        assert!(disk.shut_down().is_err());
+        drop(disk);
+        let (disk, recovery) = Disk::open(&dir, config()).unwrap();
+        assert!(!recovery.records[0].trusted);
+        assert_eq!(disk.read(location, 0, 1000).unwrap(), vec![7; 1000]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Blocks written, recorded and cleared come back as the table left
