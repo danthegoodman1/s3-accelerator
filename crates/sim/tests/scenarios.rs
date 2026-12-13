@@ -1211,3 +1211,25 @@ fn expiration_refreshes_headers_even_when_the_body_is_unchanged() {
         assert_eq!(sim.summary().origin_requests, before + 1);
     }
 }
+
+#[test]
+fn disconnecting_one_reader_does_not_cancel_a_shared_fill() {
+    let mut sim = Simulator::new(1, Options::scenario());
+    let key = key(TTL_BUCKET, "share");
+    sim.put(&key, 2048);
+    sim.hold_forwards();
+    let a = sim.start(Request::get(key.clone()));
+    let b = sim.start(Request::get(key.clone()));
+    for _ in 0..1000 {
+        sim.step().unwrap();
+        if sim.held_forwards() == 2 {
+            break;
+        }
+    }
+    assert_eq!(sim.held_forwards(), 2);
+    sim.disconnect(a).unwrap();
+    sim.release_forwards();
+    let (head, bytes) = sim.finish(b).unwrap();
+    assert_eq!(head.status, 200);
+    assert_eq!(bytes, sim.origin().current(&key).unwrap().bytes(0..2048));
+}

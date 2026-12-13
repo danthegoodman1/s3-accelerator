@@ -93,6 +93,8 @@ pub enum Action {
     /// Drop the body of the node's response to `id`, which the client's
     /// response will not use.
     Discard { id: NodeRequestId },
+    /// Abort an unanswered exchange. A racing late answer is still safe.
+    Cancel { id: NodeRequestId },
     /// Fetch the ring from `node`, and pass it to `on_ring`.
     FetchRing { node: NodeId },
     /// Every node the ring names for a read failed: fetch the ring from a
@@ -422,6 +424,33 @@ impl Gateway {
         };
         self.reads.insert(id, read);
         self.plan(now, id);
+    }
+
+    /// The destination has gone away. A forward already handed to the
+    /// caller owns its body. Never report it as progress or replace it.
+    pub fn on_cancel(&mut self, id: ClientRequestId) {
+        let Some(read) = self.reads.remove(&id) else {
+            return;
+        };
+        match read.stage {
+            Stage::Planning => {}
+            Stage::Home { .. } => {
+                if let Some((&part, _)) = self.parts.iter().find(|(_, part)| part.read == id) {
+                    self.abandon_parts([part]);
+                }
+            }
+            Stage::Parts { parts, .. } => self.abandon_parts(parts),
+            Stage::Streaming {
+                mut parts,
+                forwarding,
+                ..
+            } => {
+                if forwarding && let Some(current) = parts.pop_front() {
+                    self.parts.remove(&current);
+                }
+                self.abandon_parts(parts);
+            }
+        }
     }
 
     /// A write this gateway passed to S3 succeeded at `now`: it forgets
@@ -920,6 +949,9 @@ impl Gateway {
         let Some(part) = self.parts.remove(&id) else {
             return;
         };
+        if failure.is_none() {
+            self.actions.push(Action::Cancel { id });
+        }
         if suspect {
             self.suspects
                 .insert(part.node, Time(now.0 + self.config.suspect_ttl));
@@ -1111,8 +1143,7 @@ impl Gateway {
         }
     }
 
-    /// Stops waiting for a read's other parts; answered ones are dropped
-    /// now, the rest when they arrive.
+    /// Release answered parts and stop unanswered exchanges.
     fn abandon_parts_except(&mut self, id: ClientRequestId, keep: NodeRequestId) {
         let Some(read) = self.reads.get(&id) else {
             return;
@@ -1127,10 +1158,12 @@ impl Gateway {
 
     fn abandon_parts(&mut self, parts: impl IntoIterator<Item = NodeRequestId>) {
         for part in parts {
-            if let Some(part_state) = self.parts.remove(&part)
-                && part_state.answer.is_some()
-            {
-                self.actions.push(Action::Discard { id: part });
+            if let Some(state) = self.parts.remove(&part) {
+                self.actions.push(if state.answer.is_some() {
+                    Action::Discard { id: part }
+                } else {
+                    Action::Cancel { id: part }
+                });
             }
         }
     }
@@ -1774,6 +1807,37 @@ mod tests {
                 len: last - first + 1,
             })
         );
+        gateway.on_cancel(client);
+        let releases = gateway.drain();
+        assert_eq!(releases.len(), parts.len() - 1);
+        assert!(releases.iter().all(|a| matches!(a, Action::Cancel { .. })));
+        gateway.on_forwarded(Time(4), parts[0], last - first + 1);
+        assert!(gateway.drain().is_empty());
+        assert!(gateway.is_idle());
+    }
+
+    #[test]
+    fn cancellation_and_timeout_release_unanswered_exchanges() {
+        for timeout in [false, true] {
+            let mut gateway = gateway();
+            let key = ObjectKey {
+                bucket: "b".into(),
+                key: "k".into(),
+            };
+            let id = ClientRequestId(1);
+            gateway.on_request(Time(0), id, Request::get(key));
+            let part = sends(&gateway.drain())[0];
+            if timeout {
+                gateway.on_tick(Time(1001));
+            }
+            gateway.on_cancel(id);
+            let actions = gateway.drain();
+            assert!(actions.contains(&Action::Cancel { id: part }));
+            assert!(gateway.is_idle());
+            gateway.on_forwarded(Time(1002), part, 0);
+            gateway.on_node_response(Time(1003), part, ResponseHead::status(200), None, false);
+            assert_eq!(gateway.drain(), [Action::Discard { id: part }]);
+        }
     }
 
     /// A node answers a part with other bytes than it asked for, as a node

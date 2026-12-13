@@ -1892,6 +1892,34 @@ impl Simulator {
         self.holding_forwards = true;
     }
 
+    /// Disconnect one scripted reader during a held forward. Other readers
+    /// sharing its body still have their own client and response events.
+    pub fn disconnect(&mut self, read: u64) -> Result<(), Failure> {
+        let (&(gateway, request), &attempt) = self
+            .gateway_requests
+            .iter()
+            .find(|(_, attempt)| self.attempts[attempt].request == read)
+            .expect("an active read");
+        let index = self
+            .held_forwards
+            .iter()
+            .position(|event| {
+                matches!(event,
+                    Event::Forwarded {gateway: g, request: r, ..} if (*g, *r) == (gateway, request)
+                )
+            })
+            .expect("a held forward");
+        self.held_forwards.remove(index);
+        self.gateway_requests.remove(&(gateway, request));
+        self.client_responses.remove(&(gateway, request));
+        self.attempts.remove(&attempt);
+        self.watched.remove(&read);
+        let pending = self.requests.remove(&read).expect("a pending read");
+        self.in_flight[pending.client] -= 1;
+        self.gateways[gateway].on_cancel(request);
+        self.drain_gateway(gateway)
+    }
+
     /// Lets held forwards finish, and later ones run as usual.
     pub fn release_forwards(&mut self) {
         self.holding_forwards = false;
@@ -3256,6 +3284,9 @@ impl Simulator {
                 gateway::Action::Respond { request, head } => {
                     self.respond_to_client(gateway, request, head, Vec::new())?;
                 }
+                // A node may already be running the request. Let its
+                // reply race the cancellation and check late-body disposal.
+                gateway::Action::Cancel { .. } => {}
                 gateway::Action::Discard { id } => {
                     if self.gateway_bodies.remove(&(gateway, id)).is_none() {
                         return Err(

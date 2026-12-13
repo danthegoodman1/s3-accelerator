@@ -1154,14 +1154,14 @@ async fn pass_through(engine: &SharedNode, mut body: Incoming, readers: Vec<Read
             }),
         }
     }
-    let end = replies
-        .iter()
-        .map(|(_, end, _)| *end)
-        .chain(gathering.iter().map(|slot| slot.end))
-        .max()
-        .unwrap_or(0);
     let mut position = 0;
-    while position < end {
+    loop {
+        replies.retain(|(_, end, chunks)| {
+            *end > position && chunks.as_ref().is_some_and(|sender| !sender.is_closed())
+        });
+        if replies.is_empty() && gathering.is_empty() {
+            break;
+        }
         let chunk = match origin::next_frame(&mut body).await {
             Ok(Some(chunk)) => chunk,
             Ok(None) | Err(_) => break,

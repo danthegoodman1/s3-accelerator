@@ -170,10 +170,10 @@ After cancellation, the gateway emits no new sends for that read. Outstanding ta
 | Status | Type | Item | Evidence / gap |
 | --- | --- | --- | --- |
 | Complete | Review | 5.0 Count work after disconnect | A loopback peer answered HEAD for a 1 GiB object, then returned range response heads only. At the first 32 MiB forward, 64 MiB had been requested. Simulating [a failed client write](crates/server/src/server.rs#L1167) with `forwarded(from, len, None)` and dropping the receiver raised the total requested to 1,024 MiB. |
-| Incomplete | Work | 5A Represent cancellation explicitly | Missing a client request handle and terminal transition. [GatewayEngine::act](crates/server/src/gateway_engine.rs#L384) also reports the full length when delivery fails, causing [on_forwarded](crates/core/src/gateway.rs#L553) to replenish the window. Remove both synthetic completions. |
-| Incomplete | Work | 5B Stop abandoned I/O | Missing cancellation of [pending exchanges](crates/server/src/gateway_engine.rs#L450) on abandonment or timeout, disposal of unread connections, and an early stop in [pass_through](crates/server/src/node_engine.rs#L1206) once no live reader or scheduled write needs the remaining bytes. |
-| Incomplete | Test | 5C Distinguish destination and source failures | Missing simulator cancellation, [streaming tests](crates/server/tests/streaming.rs) counting requests and releases, and mutants. |
-| Incomplete | Gate | 5D Verify cleanup and sharing | Missing proof of no new dispatch, bounded cleanup and successful delivery to the remaining reader. |
+| Complete | Work | 5A Represent cancellation explicitly | `ClientRead` owns the gateway request and cancels on drop. The server watches for socket errors while awaiting events. Both synthetic completions are gone. |
+| Complete | Work | 5B Stop abandoned I/O | Pending tasks have abort handles. A timeout or abandoned exchange closes its connection. `pass_through` checks remaining readers and writes before pulling another frame. |
+| Complete | Test | 5C Distinguish destination and source failures | The core timeout and cancellation test, held-forward simulator case and loopback test passed. The three cancellation mutations each failed a targeted test. |
+| Complete | Gate | 5D Verify cleanup and sharing | The two-connection loopback test requested only 64 MiB of a 1 GiB object and observed both sockets close with no pending body, client or task. Shared readers and existing short-source scenarios passed, as did seeds 0–499. |
 
 ## Phase 6. Use one bounded planner for large reads
 

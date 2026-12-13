@@ -1079,7 +1079,19 @@ async fn read(
     // The started response's head, which waits to go out with the body's
     // first bytes.
     let mut waiting: Option<ResponseHead> = None;
-    while let Some(event) = events.recv().await {
+    loop {
+        // A reset can arrive before any head. An orderly write-half close
+        // is legal HTTP and still expects a response.
+        let event = tokio::select! {
+            biased;
+            event = events.recv() => match event { Some(event) => event, None => break },
+            ready = connection.stream().ready(tokio::io::Interest::ERROR) => {
+                ready?;
+                return Err(connection.stream().take_error()?.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::ConnectionReset, "client socket closed")
+                }));
+            }
+        };
         match event {
             Event::Respond(head) => {
                 let response = answer(&head, method, presenting);
@@ -1167,7 +1179,7 @@ async fn read(
                 if let Err(Short::Destination(error)) = relayed {
                     // The client is gone, and needs none of the rest.
                     context.metrics.relay_cut(Side::Client);
-                    GatewayEngine::forwarded(&context.gateway, from, len, None);
+                    // Dropping the read cancels the remaining exchanges.
                     return Err(error);
                 }
                 let read_in_full = relayed.is_ok() && copied == first + body.unread();

@@ -59,6 +59,12 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("the gateway ignores client cancellation",
+     [(GATEWAY, "pub fn on_cancel(&mut self, id: ClientRequestId) {", "pub fn on_cancel(&mut self, id: ClientRequestId) { return;")]),
+    ("an abandoned client leaves its exchanges running",
+     [(GATEWAY_ENGINE, "engine.gateway.on_cancel(self.id);", "")]),
+    ("a timeout leaves the old exchange running",
+     [(GATEWAY, "if failure.is_none() { self.actions.push(Action::Cancel { id }); }", "")]),
     ("a warm check from before the write restores old headers",
      [(NODE, "changed.next <= check", "changed.at <= sent")]),
     ("later readers inherit an earlier error",
