@@ -1181,3 +1181,33 @@ fn a_gateway_whose_ring_names_only_gone_nodes_finds_the_ring() {
     assert_eq!((head.status, body.len()), (200, 100));
     assert_eq!(sim.gateway_ring(0), [2]);
 }
+
+#[test]
+fn expiration_refreshes_headers_even_when_the_body_is_unchanged() {
+    let mut options = Options::scenario();
+    options.ttl = 100;
+    options.ttl_admit_on_first_read = true;
+    let mut sim = Simulator::new(1, options);
+    let key = key(TTL_BUCKET, "same-bytes");
+    sim.put(&key, 64);
+    let (initial, body) = sim.read(Request::get(key.clone())).unwrap();
+    for version in ["v2", "v3"] {
+        let headers = vec![
+            ("x-amz-meta-name".into(), version.into()),
+            ("content-type".into(), format!("application/{version}")),
+        ];
+        sim.replace_headers(&key, headers.clone());
+        for _ in 0..101 {
+            sim.step().unwrap();
+        }
+        let before = sim.summary().origin_requests;
+        let first = sim.start(Request::head(key.clone()));
+        let second = sim.start(Request::get(key.clone()));
+        assert_eq!(sim.finish(first).unwrap().0.headers, headers);
+        let (head, bytes) = sim.finish(second).unwrap();
+        assert_eq!(head.etag, initial.etag);
+        assert_eq!(head.headers, headers);
+        assert_eq!(bytes, body);
+        assert_eq!(sim.summary().origin_requests, before + 1);
+    }
+}

@@ -14,11 +14,11 @@
 //! candidates for the rest of that version; if the object changed, or no
 //! node can serve the rest, the response ends early and the client retries.
 
-use crate::Time;
 use crate::layout::Layout;
 use crate::node::{BucketPolicy, Freshness, HotHint, ObjectMeta, RangeRead, Read};
 use crate::placement::{NodeId, Placement, PlacementHash, Ring, down_version};
 use crate::s3::{Answer, ContentRange, ETag, Method, ObjectKey, Request, ResponseHead, answer};
+use crate::{Time, Validated};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Stale retries after which a read goes to S3 directly, through the home,
@@ -162,7 +162,7 @@ enum Stage {
     /// Planning has not started or is starting again.
     Planning,
     /// The home was asked, at `sent`.
-    Home { sent: Time },
+    Home { sent: Time, order: u64 },
     /// Parts were sent to their owners; the response starts once all
     /// have answered.
     Parts {
@@ -432,7 +432,7 @@ impl Gateway {
     /// metadata from before the write has expired.
     pub fn on_write(&mut self, now: Time, key: &ObjectKey, via: Option<NodeId>) {
         self.now = self.now.max(now);
-        self.cache.written(key, now);
+        self.cache.written(key, self.next_node_request);
         let home = self.ring.owner(Placement::Home(key).hash());
         if let Freshness::Ttl(ttl) = self.policy(&key.bucket).freshness
             && (via.is_none() || via != home)
@@ -452,7 +452,7 @@ impl Gateway {
             .reads
             .values()
             .filter_map(|read| match read.stage {
-                Stage::Home { sent } => Some(sent),
+                Stage::Home { order, .. } => Some(order),
                 _ => None,
             })
             .min();
@@ -512,11 +512,11 @@ impl Gateway {
         let id = part.read;
         let read = self.reads.get_mut(&id).expect("a part's read exists");
         match &read.stage {
-            Stage::Home { sent } => {
+            Stage::Home { sent, order } => {
                 if let Some(meta) = meta {
                     let (key, sent) = (read.request.key.clone(), *sent);
                     self.cache
-                        .insert(key, CachedMeta::new(meta, sent, now), sent);
+                        .insert(key, CachedMeta::new(meta, sent, now), *order);
                 }
                 self.start(id, head, VecDeque::from([from]));
             }
@@ -594,13 +594,13 @@ impl Gateway {
         };
         let id = part.read;
         let read = self.reads.get_mut(&id).expect("a part's read exists");
-        let Stage::Home { sent } = read.stage else {
+        let Stage::Home { sent, order } = read.stage else {
             unreachable!("only the home answers with metadata");
         };
         read.stage = Stage::Planning;
         let key = read.request.key.clone();
         let cached = CachedMeta::new(meta, sent, now);
-        self.cache.insert(key, cached.clone(), sent);
+        self.cache.insert(key, cached.clone(), order);
         self.plan_with(id, &cached.meta);
     }
 
@@ -649,7 +649,10 @@ impl Gateway {
         let stale = self.cache.take_stale(&key);
         let read = self.reads.get_mut(&id).expect("planned read exists");
         let request = read.request.clone();
-        read.stage = Stage::Home { sent: now };
+        read.stage = Stage::Home {
+            sent: now,
+            order: self.next_node_request,
+        };
         let read = Read::Object {
             request,
             stale,
@@ -1146,14 +1149,14 @@ struct CachedMeta {
     meta: ObjectMeta,
     /// When the home confirmed the metadata with S3, or earlier: the
     /// gateway's request time less the metadata's age.
-    validated: Time,
+    validated: Validated,
     received: Time,
 }
 
 impl CachedMeta {
     fn new(meta: ObjectMeta, sent: Time, now: Time) -> CachedMeta {
         CachedMeta {
-            validated: Time(sent.0.saturating_sub(meta.age)),
+            validated: Validated::at(sent, meta.age),
             meta,
             received: now,
         }
@@ -1166,10 +1169,9 @@ struct MetadataCache {
     entries: BTreeMap<ObjectKey, Entry>,
     recency: BTreeMap<u64, ObjectKey>,
     next_use: u64,
-    /// When each key was last written through this gateway, while reads
-    /// sent before then may still be answered: their answers predate the
-    /// write, and are ignored. Capacity never evicts these.
-    writes: BTreeMap<ObjectKey, Time>,
+    /// First dispatch eligible to cache a response after each write.
+    /// Independent of LRU capacity and the resolution of the clock.
+    writes: BTreeMap<ObjectKey, u64>,
 }
 
 struct Entry {
@@ -1205,7 +1207,7 @@ impl MetadataCache {
         let fresh = match policy.freshness {
             Freshness::Immutable => cached.received.0 + purge_window >= arrived.0,
             Freshness::Ttl(bucket_ttl) => {
-                cached.validated.0 + bucket_ttl >= arrived.0 && cached.received.0 + ttl >= arrived.0
+                cached.validated.age(arrived) <= bucket_ttl && cached.received.0 + ttl >= arrived.0
             }
         };
         if !fresh {
@@ -1217,7 +1219,7 @@ impl MetadataCache {
 
     /// Stores metadata from the answer to a read sent at `sent`, unless a
     /// write or newer metadata superseded it.
-    fn insert(&mut self, key: ObjectKey, meta: CachedMeta, sent: Time) {
+    fn insert(&mut self, key: ObjectKey, meta: CachedMeta, sent: u64) {
         if self.writes.get(&key).is_some_and(|written| sent < *written) {
             return;
         }
@@ -1232,14 +1234,14 @@ impl MetadataCache {
         self.put(key, Some(meta));
     }
 
-    fn written(&mut self, key: &ObjectKey, now: Time) {
-        self.writes.insert(key.clone(), now);
+    fn written(&mut self, key: &ObjectKey, next: u64) {
+        self.writes.insert(key.clone(), next);
         self.remove(key);
     }
 
     /// Forgets writes that no read still in flight was sent before, given
-    /// the oldest read's send time.
-    fn forget_writes_before(&mut self, oldest: Option<Time>) {
+    /// the oldest outstanding home dispatch.
+    fn forget_writes_before(&mut self, oldest: Option<u64>) {
         match oldest {
             Some(oldest) => self.writes.retain(|_, written| *written > oldest),
             None => self.writes.clear(),
@@ -1406,6 +1408,31 @@ mod tests {
         assert_eq!(fetches(&mut gateway), 1);
     }
 
+    #[test]
+    fn a_new_gateway_preserves_age_from_before_startup() {
+        let mut gateway = gateway_holding(1);
+        gateway.config.default_policy.freshness = Freshness::Ttl(5_000);
+        let key = ObjectKey {
+            bucket: "b".into(),
+            key: "k".into(),
+        };
+        gateway.on_request(Time(10), ClientRequestId(1), Request::head(key.clone()));
+        let from = sends(&gateway.drain())[0];
+        gateway.on_node_metadata(
+            Time(11),
+            from,
+            ObjectMeta {
+                etag: ETag("old".into()),
+                size: 10,
+                headers: vec![],
+                age: 4_990,
+            },
+        );
+        gateway.drain();
+        gateway.on_request(Time(21), ClientRequestId(2), Request::head(key));
+        assert_eq!(sends(&gateway.drain()).len(), 1);
+    }
+
     /// An answer to a read sent before a write through the gateway never
     /// caches the key's metadata, even once other keys have taken the
     /// key's place in the cache.
@@ -1446,7 +1473,8 @@ mod tests {
         gateway.on_request(Time(0), ClientRequestId(1), Request::head(key("k")));
         let racing = home_read(gateway.drain()).expect("the home is asked");
         let home = gateway.ring().owner(Placement::Home(&key("k")).hash());
-        gateway.on_write(Time(1), &key("k"), home);
+        gateway.on_write(Time(0), &key("k"), home);
+        gateway.on_tick(Time(1));
         gateway.on_request(Time(2), ClientRequestId(2), Request::head(key("other")));
         let other = home_read(gateway.drain()).expect("the home is asked");
         let (head, meta) = answer("other");

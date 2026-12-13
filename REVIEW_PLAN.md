@@ -113,10 +113,10 @@ The old reply never changes a post-write HEAD or GET. Eligible earlier readers s
 | Status | Type | Item | Evidence / gap |
 | --- | --- | --- | --- |
 | Complete | Review | 3.0 Reproduce three races | At 10 ms send HEAD then report a write through the home. Tick at 12, deliver the old answer at 13. HEAD at 14 returned the old ETag. A [warm check](crates/core/src/node.rs#L1204) overtaken in the same millisecond also restored old metadata. With the write at 11, both probes requested fresh metadata. A missing read, create and second read all at 10 shared the first read's 404 at 11. |
-| Incomplete | Work | 3A Order gateway invalidations | [MetadataCache](crates/core/src/gateway.rs#L1220) accepts equality and drops equal-time markers. Missing a write cutoff tied to outstanding home requests, independent of metadata eviction and the [millisecond clock](crates/server/src/gateway_engine.rs#L425). |
-| Incomplete | Work | 3B Order home waiters and warm checks | Missing a dispatch cutoff in [resume](crates/core/src/node.rs#L2487) and a way to reject superseded warm checks. Preserve the upload's own preceding invalidation. |
-| Incomplete | Test | 3C Exercise real input order | Missing the schedules above, [cross-loop coverage](crates/server/tests/loops.rs), and mutants. The [simulator check](crates/sim/src/lib.rs#L3906) assumes clients send before a tick's messages arrive. Model sub-tick ordering independently. |
-| Incomplete | Gate | 3D Prove post-write visibility | Missing evidence for equal-time reads, bounded marker lifetimes and continued progress under writes and eviction. |
+| Complete | Work | 3A Order gateway invalidations | Home requests keep their initial dispatch sequence. The gateway retains the write cutoff separately from LRU entries until every earlier home request has returned. |
+| Complete | Work | 3B Order home waiters and warm checks | Each waiter captures the next eligible origin request at arrival. The home compares warm checks with the same sequence at invalidation. |
+| Complete | Test | 3C Exercise real input order | Core tests cover same-tick 404 and 503, a displaced gateway entry and a delayed warm check. The simulator snapshots acknowledgements at dispatch. The write, scenario and cross-loop suites passed. Targeted mutations to the three checks failed. |
+| Complete | Gate | 3D Prove post-write visibility | The capacity-one test includes an intervening tick. Continuous-write and same-tick scenarios passed along with optimized seeds 0–499. A marker is removed once no earlier home request remains. |
 
 ## Phase 4. Refresh headers independently of block identity
 
@@ -142,10 +142,10 @@ The first read outside the freshness bound gets current headers. Concurrent refr
 | --- | --- | --- | --- |
 | Complete | Review | 4.0 Reproduce indefinite header staleness | S3 permits [metadata changes with the same ETag](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html) and [conditional HEAD returns 304 on a match](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html). With a 5 s TTL and a same-tag event, a scripted origin changed `x-amz-meta-name` from v1 to v2. [Revalidation](crates/core/src/node.rs#L2564) replayed v1 at 6, 12 and 18 s. |
 | Complete | Review | 4.1 Reproduce an extended TTL | The gateway sent at uptime 10 ms and received metadata aged 4,990 ms at 11 ms, with a 5,000 ms bucket TTL. HEAD still hit at uptime 100 ms. [CachedMeta](crates/core/src/gateway.rs#L1153) clamps validation to process start. [Peer metadata](crates/core/src/node.rs#L2327) uses the same subtraction. |
-| Incomplete | Work | 4A Change refresh and event semantics | Missing coordinated changes to [serve](crates/core/src/node.rs#L2177), [change_to](crates/core/src/node.rs#L1516), revalidation and the spec. Model distinct metadata revisions for one byte version in [the simulator origin](crates/sim/src/origin.rs#L65), which currently invents a new tag on every put. |
-| Incomplete | Work | 4B Preserve elapsed age | Missing a carried age plus local elapsed time from dispatch, including transit, across both handoffs. Retain restart and write safeguards. |
-| Incomplete | Test | 4C Cover both expiry paths | Missing simulator, controlled-origin and [S3 header conformance tests](tests/get_object.rs#L208), request counts and mutants. |
-| Incomplete | Gate | 4D Demonstrate bounded freshness | Missing a header and byte comparison across several TTLs, different uptimes, event delivery and a failed refresh. |
+| Complete | Work | 4A Change refresh and event semantics | The contract now uses shared unconditional HEAD revalidation and invalidates same-tag mutable headers. The origin model retains independent header revisions for the same bytes. |
+| Complete | Work | 4B Preserve elapsed age | `Validated` preserves age on both handoffs even across process start. Peer checks account for changes and restart time. |
+| Complete | Test | 4C Cover both expiry paths | The new repeated-expiry, event and startup tests caught the conditional HEAD, skipped invalidation and clamped-age mutations. All 18 conformance tests passed directly and through the accelerator. |
+| Complete | Gate | 4D Demonstrate bounded freshness | `expiration_refreshes_headers_even_when_the_body_is_unchanged` verifies two replacements and one HEAD each for simultaneous readers. Gateway startup, previous-home, failed refresh and two-node event tests passed. |
 
 ## Phase 5. Stop work when a reader leaves
 

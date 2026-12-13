@@ -59,6 +59,16 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("a warm check from before the write restores old headers",
+     [(NODE, "changed.next <= check", "changed.at <= sent")]),
+    ("later readers inherit an earlier error",
+     [(NODE, "w.next_origin <= origin", "w.arrived <= self.origins[&origin].sent")]),
+    ("a new gateway discards age older than its uptime",
+     [(GATEWAY, "validated: Validated::at(sent, meta.age),", "validated: Validated::at(sent, meta.age.min(sent.0)),")]),
+    ("TTL validation depends on the byte tag",
+     [(NODE, "let request = Request::head(key.clone()); let purpose = Purpose::Revalidate",
+             "let request = Request {if_none_match: Some(meta.etag.clone()), ..Request::head(key.clone())}; let purpose = Purpose::Revalidate"),
+      (NODE, "(200, Some(fresh)) => {", "(304, _) => *validated = Validated::at(sent, 0), (200, Some(fresh)) => {")]),
     ("purge confirmations ignore the generation",
      [(NODE, "generation != pending.generation || !nodes.remove(&node)", "!nodes.remove(&node)")]),
     ("a new peer pins a retired slot",
@@ -88,7 +98,7 @@ MUTANTS = [
     ),
     (
         "ttl metadata served past its age",
-        [(NODE, "Freshness::Ttl(ttl) => validated.0 + ttl >= arrived.0,", "Freshness::Ttl(_) => true,")],
+        [(NODE, "Freshness::Ttl(ttl) => validated.age(arrived) <= ttl,", "Freshness::Ttl(_) => true,")],
     ),
     (
         "doorkeeper admits on the first read",
@@ -118,8 +128,8 @@ MUTANTS = [
     ),
     (
         "revalidation keeps the old metadata",
-        [(NODE, "(200, Some(fresh)) => {\n                *meta = fresh;\n                *validated = sent;\n            }",
-          "(200, Some(_)) => *validated = sent,")],
+        [(NODE, "(200, Some(fresh)) => {\n                *meta = fresh;\n                *validated = Validated::at(sent, 0);\n            }",
+          "(200, Some(_)) => *validated = Validated::at(sent, 0),")],
     ),
     (
         "concurrent first reads fetch separately",
@@ -251,7 +261,7 @@ MUTANTS = [
     ),
     (
         "a previous home's metadata ages from when it arrived",
-        [(NODE, "let validated = Time(sent.0.saturating_sub(meta.age));", "let validated = sent;")],
+        [(NODE, "let validated = Validated::at(sent, meta.age);", "let validated = Validated::at(sent, 0);")],
     ),
     (
         "gossip addresses are learned only with a new ring",
@@ -348,7 +358,7 @@ MUTANTS = [
     ),
     (
         "gateway metadata used past the bucket's ttl",
-        [(GATEWAY, "cached.validated.0 + bucket_ttl >= arrived.0 && cached.received.0 + ttl >= arrived.0",
+        [(GATEWAY, "cached.validated.age(arrived) <= bucket_ttl && cached.received.0 + ttl >= arrived.0",
           "cached.received.0 + ttl >= arrived.0")],
     ),
     (
@@ -357,7 +367,7 @@ MUTANTS = [
     ),
     (
         "the proxying gateway keeps its entry after a write",
-        [(GATEWAY, "self.cache.written(key, now);", "let _ = (key, now);")],
+        [(GATEWAY, "self.cache.written(key, self.next_node_request);", "let _ = (key, now);")],
     ),
     (
         "an answer older than a write restores the gateway's entry",
@@ -690,8 +700,8 @@ MUTANTS = [
     (
         "a write marker leaves with its key's cache entry",
         [
-            (GATEWAY, "self.writes.insert(key.clone(), now);\n        self.remove(key);",
-             "self.writes.insert(key.clone(), now);\n        self.put(key.clone(), None);"),
+            (GATEWAY, "self.writes.insert(key.clone(), next);\n        self.remove(key);",
+             "self.writes.insert(key.clone(), next);\n        self.put(key.clone(), None);"),
             (GATEWAY, "let (_, oldest) = self.recency.pop_first().expect(\"over capacity\");",
              "let (_, oldest) = self.recency.pop_first().expect(\"over capacity\");\n            self.writes.remove(&oldest);"),
         ],
@@ -729,8 +739,8 @@ MUTANTS = [
           "        for event in expired { self.events.remove(&event); self.actions.push(Action::EventDone { event }); }")],
     ),
     (
-        "an event for the version the home holds drops it",
-        [(NODE, "&& meta.etag == *etag\n        {\n            return;\n        }", "&& meta.etag == *etag && false\n        {\n            return;\n        }")],
+        "an event for the same ETag leaves old headers",
+        [(NODE, "if self.policy(&key.bucket).freshness == Freshness::Immutable { return; }", "if true { return; }")],
     ),
     (
         "a home ignores an event another node passed on",
@@ -1211,7 +1221,7 @@ MUTANTS = [
     ),
     (
         "writes that overtake a metadata fetch starve its read",
-        [(NODE, "Some(meta) if superseded => {\n                    let shared = shared(&meta, sent, now);\n                    self.plan(request, &key, &meta, shared);\n                }",
+        [(NODE, "Some(meta) if superseded => {\n                    let shared = shared(&meta, Validated::at(sent, 0), now);\n                    self.plan(request, &key, &meta, shared);\n                }",
                 "Some(_) if superseded => self.serve(now, request),")],
     ),
     (

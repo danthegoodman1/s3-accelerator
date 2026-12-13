@@ -504,7 +504,7 @@ async fn a_read_after_a_write_through_the_gateway_sees_the_write() {
 /// queue. Only node 0 polls the queue, and the key's home is node 1, so
 /// node 0 passes the event on; the home drops the old version, and the
 /// next read returns the new one. An event for the version the cache
-/// holds changes nothing, so the read after it costs no S3 request.
+/// holds still requires one HEAD to pick up new headers.
 #[tokio::test(flavor = "current_thread")]
 async fn an_event_from_the_queue_reaches_the_home() {
     LocalSet::new()
@@ -563,7 +563,7 @@ async fn an_event_from_the_queue_reaches_the_home() {
                 .expect("a node deletes the message");
             let read = send(port, "GET", &path, "", &[], Vec::new()).await;
             assert_eq!(read, (200, changed));
-            assert_eq!(origin.requests.get(), before);
+            assert_eq!(origin.requests.get(), before + 1);
         })
         .await;
 }

@@ -817,6 +817,9 @@ struct Attempt {
     client: usize,
     gateway: usize,
     sent: u64,
+    /// Snapshot at dispatch, so a later acknowledgement in the same tick
+    /// cannot strengthen or weaken the required history for this attempt.
+    acknowledged: Option<Acknowledged>,
 }
 
 /// A client's write through a gateway, until the client hears or gives up.
@@ -833,11 +836,10 @@ struct Change {
 }
 
 /// A write through a gateway that its client heard succeed: when S3
-/// applied it, when the client heard, and the gateway's ring version.
+/// applied it and the gateway's ring version.
 #[derive(Clone, Copy)]
 struct Acknowledged {
     applied: u64,
-    heard: u64,
     ring: u64,
 }
 
@@ -1283,6 +1285,12 @@ impl Simulator {
         self.notify(key);
     }
 
+    /// Simulate a metadata-only replacement with unchanged bytes and ETag.
+    pub fn replace_headers(&mut self, key: &ObjectKey, headers: Vec<(String, String)>) {
+        self.origin.replace_headers(self.now, key, headers);
+        self.notify(key);
+    }
+
     pub fn delete(&mut self, key: &ObjectKey) {
         self.origin.delete(self.now, key);
         self.notify(key);
@@ -1525,6 +1533,13 @@ impl Simulator {
             node.on_write(now, key);
             self.drain_node(home.0 as usize)?;
         }
+        self.acknowledged.insert(
+            (gateway, key.clone()),
+            Acknowledged {
+                applied: self.now,
+                ring: self.gateways[gateway].ring().version(),
+            },
+        );
         self.gateways[gateway].on_write(now, key, Some(home));
         self.drain_gateway(gateway)
     }
@@ -2489,6 +2504,7 @@ impl Simulator {
             client,
             gateway,
             sent,
+            acknowledged: self.acknowledged.get(&(gateway, read.key.clone())).copied(),
         };
         self.attempts.insert(attempt, entry);
         if self.trace {
@@ -2979,7 +2995,6 @@ impl Simulator {
                     self.summary.gateway_writes += 1;
                     let heard = Acknowledged {
                         applied,
-                        heard: self.now,
                         ring: entry.ring,
                     };
                     let latest = self
@@ -3861,6 +3876,7 @@ impl Simulator {
 
     fn answer(&mut self, attempt: u64, head: ResponseHead, body: Vec<u8>) -> Result<(), Failure> {
         let Attempt {
+            acknowledged,
             request,
             gateway,
             sent,
@@ -3947,10 +3963,7 @@ impl Simulator {
         let (current, since) = self.gateway_rings[gateway];
         // A read through the gateway that passed a write, sent once the
         // write succeeded, sees it while the gateway's ring stays the same.
-        // Clients send before a tick's messages arrive, so a read sent in
-        // the tick its client heard came first.
-        if let Some(write) = self.acknowledged.get(&(gateway, read.key.clone()))
-            && write.heard < sent
+        if let Some(write) = acknowledged
             && write.ring == current
             && since <= write.applied
         {

@@ -11,7 +11,6 @@
 //! recovered block's first read checks its bytes against the recorded
 //! checksum; a block that fails is dropped and read again from S3.
 
-use crate::Time;
 use crate::doorkeeper::Doorkeeper;
 use crate::formats::Format;
 use crate::layout::Layout;
@@ -21,6 +20,7 @@ use crate::s3::{
     preconditions,
 };
 use crate::store::{BlockKey, BlockState, ClassUsage, Location, Store, StoreConfig, VersionId};
+use crate::{Time, Validated};
 use std::collections::{BTreeMap, BTreeSet};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -96,7 +96,7 @@ pub enum Freshness {
     /// Objects never change once written, so metadata never expires.
     Immutable,
     /// Metadata older than this many milliseconds is revalidated with
-    /// `If-None-Match` before it is used.
+    /// an unconditional HEAD before it is used.
     Ttl(u64),
 }
 
@@ -449,6 +449,12 @@ pub struct StoredBlock {
     pub len: u64,
 }
 
+struct Change {
+    at: Time,
+    /// First origin request that could have been sent after this change.
+    next: OriginRequestId,
+}
+
 struct PendingPurge {
     nodes: BTreeSet<NodeId>,
     again: Time,
@@ -468,7 +474,7 @@ pub struct Node {
     /// Changes this node learned of lately, from a gateway's write, S3's
     /// answer or S3's event: metadata validated before one, a previous
     /// home's or S3's, is stale.
-    written: BTreeMap<ObjectKey, Time>,
+    written: BTreeMap<ObjectKey, Change>,
     /// When this node restarted, if it ran before: it forgot the changes
     /// it had learned of, so a previous home's metadata validated before
     /// then may be stale.
@@ -547,7 +553,7 @@ enum Object {
     Known {
         meta: Meta,
         /// When the request that confirmed the metadata was sent.
-        validated: Time,
+        validated: Validated,
         revalidation: Option<(OriginRequestId, Vec<GatewayRequestId>)>,
         /// Its place in `recency`.
         used: u64,
@@ -667,6 +673,8 @@ enum Purpose {
 struct Waiting {
     read: Read,
     arrived: Time,
+    /// Requests numbered below this had already left when this read arrived.
+    next_origin: OriginRequestId,
     /// Set once the metadata is known and the body planned.
     plan: Option<Plan>,
 }
@@ -782,7 +790,7 @@ impl Node {
         for (key, meta) in metadata {
             node.saved_entries += 1;
             match meta {
-                Some(meta) => node.keep(key, meta, Time::default()),
+                Some(meta) => node.keep(key, meta, Validated::at(Time::default(), 0)),
                 None => {
                     node.forget(&key);
                 }
@@ -964,6 +972,7 @@ impl Node {
                         direct: false,
                     },
                     arrived: now,
+                    next_origin: OriginRequestId(self.next_origin),
                     plan: None,
                 };
                 self.waiting.insert(id, waiting);
@@ -1084,6 +1093,7 @@ impl Node {
         let waiting = Waiting {
             read: Read::Range(range.clone()),
             arrived: now,
+            next_origin: OriginRequestId(self.next_origin),
             plan: None,
         };
         self.waiting.insert(id, waiting);
@@ -1240,18 +1250,18 @@ impl Node {
         let (key, etag, size) = (key.clone(), etag.clone(), *size);
         let current =
             head.status == 200 && head.etag.as_ref() == Some(&etag) && head.content_length == size;
-        if current && self.is_home(&key) {
-            let unchanged = self
-                .written
-                .get(&key)
-                .is_none_or(|changed| *changed <= sent);
-            if unchanged && !self.objects.contains_key(&key) {
+        let unchanged = self
+            .written
+            .get(&key)
+            .is_none_or(|changed| changed.next <= check);
+        if current && unchanged && self.is_home(&key) {
+            if !self.objects.contains_key(&key) {
                 let meta = Meta {
                     etag: etag.clone(),
                     size,
                     headers: head.headers.clone(),
                 };
-                self.know(key.clone(), meta, sent);
+                self.know(key.clone(), meta, Validated::at(sent, 0));
             }
             // The version stays while the loop runs, though a reservation
             // may evict its other blocks.
@@ -1603,13 +1613,18 @@ impl Node {
             .collect()
     }
 
-    /// S3 says `key` holds `etag`, or nothing for `None`. Metadata of that
-    /// version stands; any other goes, as after a write.
+    /// An event may name the current ETag even though the headers changed.
     fn change_to(&mut self, now: Time, key: &ObjectKey, etag: Option<&ETag>) {
         if let (Some(etag), Some(Object::Known { meta, .. })) = (etag, self.objects.get(key))
             && meta.etag == *etag
         {
-            return;
+            if self.policy(&key.bucket).freshness == Freshness::Immutable {
+                return;
+            }
+            // As after recovery, fetch only the headers if we have bytes.
+            if self.holds_blocks_of(key) {
+                self.recovered.insert(VersionId::key_hash(key));
+            }
         }
         self.invalidate(now, key);
     }
@@ -1869,8 +1884,14 @@ impl Node {
     fn changed(&mut self, key: &ObjectKey) {
         let kept = self.config.fallback_window.max(self.config.origin_timeout);
         let horizon = self.now.0.saturating_sub(kept);
-        self.written.retain(|_, written| written.0 >= horizon);
-        self.written.insert(key.clone(), self.now);
+        self.written.retain(|_, written| written.at.0 >= horizon);
+        self.written.insert(
+            key.clone(),
+            Change {
+                at: self.now,
+                next: OriginRequestId(self.next_origin),
+            },
+        );
     }
 
     /// The node that owned `placement` before the last ring change, while
@@ -2257,7 +2278,7 @@ impl Node {
                 let fresh = !reported_stale
                     && match freshness {
                         Freshness::Immutable => true,
-                        Freshness::Ttl(ttl) => validated.0 + ttl >= arrived.0,
+                        Freshness::Ttl(ttl) => validated.age(arrived) <= ttl,
                     };
                 if fresh {
                     let meta = meta.clone();
@@ -2267,10 +2288,9 @@ impl Node {
                 } else if let Some((_, waiting)) = revalidation {
                     waiting.push(id);
                 } else {
-                    let request = Request {
-                        if_none_match: Some(meta.etag.clone()),
-                        ..Request::head(key.clone())
-                    };
+                    // ETags identify the bytes. A metadata-only overwrite
+                    // can match the old tag and still change every header.
+                    let request = Request::head(key.clone());
                     let purpose = Purpose::Revalidate {
                         key: key.clone(),
                         sent: now,
@@ -2418,16 +2438,16 @@ impl Node {
             }
         };
         let usable = meta.filter(|_| !superseded).and_then(|meta| {
-            let validated = Time(sent.0.saturating_sub(meta.age));
+            let validated = Validated::at(sent, meta.age);
             let written = self
                 .written
                 .get(&key)
-                .is_some_and(|&written| written >= validated);
+                .is_some_and(|written| Validated::at(written.at, 0) >= validated);
             // Validated before a restart, which forgot the changes this
             // node had learned of.
             let forgotten = self
                 .restarted
-                .is_some_and(|restarted| sent.0 < restarted.0 + meta.age);
+                .is_some_and(|restarted| validated < Validated::at(restarted, 0));
             (!written && !forgotten).then_some((meta, validated))
         });
         let Some((meta, validated)) = usable else {
@@ -2493,11 +2513,11 @@ impl Node {
                 // before the write, so the fetch still answers it: fetching
                 // again could starve it while writes keep coming.
                 Some(meta) if superseded => {
-                    let shared = shared(&meta, sent, now);
+                    let shared = shared(&meta, Validated::at(sent, 0), now);
                     self.plan(request, &key, &meta, shared);
                 }
                 Some(meta) => {
-                    self.know(key, meta, sent);
+                    self.know(key, meta, Validated::at(sent, 0));
                     self.serve(now, request);
                 }
                 None => {
@@ -2506,10 +2526,10 @@ impl Node {
                     self.respond_from(origin, request, head, Vec::new(), Holds::default(), None);
                 }
             }
-            return self.resume(now, origin, waiters, sent, &head, has_meta);
+            return self.resume(now, origin, waiters, &head, has_meta);
         }
         if let Some(meta) = meta.as_ref().filter(|_| !superseded) {
-            self.know(key.clone(), meta.clone(), sent);
+            self.know(key.clone(), meta.clone(), Validated::at(sent, 0));
         }
         let Read::Object {
             request: client, ..
@@ -2527,7 +2547,7 @@ impl Node {
         let known = meta
             .as_ref()
             .filter(|_| !superseded)
-            .map(|meta| shared(meta, sent, now));
+            .map(|meta| shared(meta, Validated::at(sent, 0), now));
         match answer {
             Some(head) => self.respond(request, head, Vec::new(), Holds::default(), known),
             None => {
@@ -2569,12 +2589,12 @@ impl Node {
                 self.unref(version);
             }
         }
-        self.resume(now, origin, waiters, sent, &head, has_meta);
+        self.resume(now, origin, waiters, &head, has_meta);
         self.arriving = None;
     }
 
-    /// Serves the requests that waited on first fetch `origin`, sent at
-    /// `sent`. A 404 or a 5xx without metadata answers those that arrived
+    /// Serves the requests that waited on first fetch `origin`.
+    /// A 404 or a 5xx without metadata answers those that arrived
     /// before the fetch left, since S3 checked after they did; the rest
     /// start over.
     fn resume(
@@ -2582,14 +2602,13 @@ impl Node {
         now: Time,
         origin: OriginRequestId,
         waiters: Vec<GatewayRequestId>,
-        sent: Time,
         head: &ResponseHead,
         known: bool,
     ) {
         let shared_answer = !known && (head.status == 404 || head.status >= 500);
         for waiter in waiters {
-            let arrived = self.waiting.get(&waiter).map(|waiting| waiting.arrived);
-            if shared_answer && arrived.is_some_and(|arrived| arrived <= sent) {
+            let waiting = self.waiting.get(&waiter);
+            if shared_answer && waiting.is_some_and(|w| w.next_origin <= origin) {
                 self.waiting.remove(&waiter);
                 let head = ResponseHead::status(head.status);
                 self.respond_from(origin, waiter, head, Vec::new(), Holds::default(), None);
@@ -2655,10 +2674,9 @@ impl Node {
         }
         let (_, waiters) = revalidation.take().expect("a revalidation was pending");
         match (head.status, metadata(&head)) {
-            (304, _) => *validated = sent,
             (200, Some(fresh)) => {
                 *meta = fresh;
-                *validated = sent;
+                *validated = Validated::at(sent, 0);
             }
             // S3 failed, or the node could not ask it: the metadata stays
             // as it was, and the reads waiting on it get the failure, as a
@@ -3527,7 +3545,7 @@ impl Node {
 
     /// Keeps metadata the home just validated, and saves it if its bucket
     /// is immutable.
-    fn know(&mut self, key: ObjectKey, meta: Meta, validated: Time) {
+    fn know(&mut self, key: ObjectKey, meta: Meta, validated: Validated) {
         self.keep(key.clone(), meta.clone(), validated);
         if self.policy(&key.bucket).freshness == Freshness::Immutable {
             self.save(Action::Remember { key, meta });
@@ -3561,7 +3579,7 @@ impl Node {
 
     /// Keeps metadata in place of any the key had, then drops the least
     /// recently used past capacity.
-    fn keep(&mut self, key: ObjectKey, meta: Meta, validated: Time) {
+    fn keep(&mut self, key: ObjectKey, meta: Meta, validated: Validated) {
         self.forget(&key);
         let used = self.next_use;
         self.next_use += 1;
@@ -3628,12 +3646,12 @@ struct BodyPlan {
 }
 
 /// Metadata as a home shares it with gateways.
-fn shared(meta: &Meta, validated: Time, now: Time) -> ObjectMeta {
+fn shared(meta: &Meta, validated: Validated, now: Time) -> ObjectMeta {
     ObjectMeta {
         etag: meta.etag.clone(),
         size: meta.size,
         headers: meta.headers.clone(),
-        age: now.0.saturating_sub(validated.0),
+        age: validated.age(now),
     }
 }
 
@@ -3721,6 +3739,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_later_read_never_inherits_an_earlier_error_in_the_same_millisecond() {
+        for status in [404, 503] {
+            let ring = Ring::new(
+                1,
+                vec![Member {
+                    id: NodeId(0),
+                    weight: NonZeroU32::MIN,
+                }],
+            );
+            let mut node = Node::new(NodeId(0), ring, config(1));
+            let read = Read::Object {
+                request: Request::head(key("k")),
+                stale: None,
+                direct: false,
+            };
+            node.on_request(Time(10), GatewayRequestId(1), read.clone());
+            node.drain();
+            node.on_write(Time(10), &key("k"));
+            node.on_request(Time(10), GatewayRequestId(2), read);
+            node.on_origin_response(Time(11), OriginRequestId(0), ResponseHead::status(status));
+            let actions = node.drain();
+            assert!(actions.iter().any(|a| matches!(a, Action::Fetch { .. })));
+            assert!(!actions.iter().any(|a| matches!(
+                a,
+                Action::Respond {
+                    request: GatewayRequestId(2),
+                    ..
+                }
+            )));
+        }
+    }
+
     /// A warm check that went out before a write through the home, and
     /// that S3 answered with the version the write replaced, leaves the
     /// home without that version's metadata, however long S3 took and
@@ -3755,7 +3806,7 @@ mod tests {
             .expect("a check");
         // Another write through the home, then a change to another key
         // long after the fallback window.
-        node.on_write(Time(10), &key("k"));
+        node.on_write(Time(0), &key("k"));
         node.on_write(Time(500), &key("other"));
         node.drain();
         let head = ResponseHead {

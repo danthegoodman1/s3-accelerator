@@ -283,3 +283,55 @@ async fn large_objects_read_whole_and_in_ranges() {
         assert!(bytes == body[first..=last], "bytes {first}-{last}");
     }
 }
+
+#[tokio::test]
+#[ignore = "needs an S3 endpoint: scripts/s3proxy start"]
+async fn new_headers_survive_an_overwrite_with_the_same_bytes() {
+    let client = client();
+    let bucket = bucket(&client, "same-bytes").await;
+    let body = pattern(1024, 37);
+    for writer in ["first", "second"] {
+        client
+            .put_object()
+            .bucket(&bucket)
+            .key("k")
+            .metadata("writer", writer)
+            .content_type(format!("application/{writer}"))
+            .body(body.clone().into())
+            .send()
+            .await
+            .unwrap();
+        let head = client
+            .head_object()
+            .bucket(&bucket)
+            .key("k")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.metadata().unwrap()["writer"], writer);
+        for range in [None, Some("bytes=10-19")] {
+            let output = client
+                .get_object()
+                .bucket(&bucket)
+                .key("k")
+                .set_range(range.map(String::from))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(output.metadata().unwrap()["writer"], writer);
+            assert_eq!(
+                output.content_type().unwrap(),
+                format!("application/{writer}")
+            );
+            let expected = if range.is_some() {
+                &body[10..20]
+            } else {
+                &body[..]
+            };
+            assert_eq!(
+                output.body.collect().await.unwrap().into_bytes().as_ref(),
+                expected
+            );
+        }
+    }
+}
