@@ -208,22 +208,38 @@ pub async fn run_with(
             admin.origins(origins.clone());
             let node_config = config.cache.node_config();
             let opening = Instant::now();
-            // Recovery reads the slot table off the event loop, which
-            // answers health checks meanwhile.
-            let (dir, store) = (node.data_dir.clone(), node_config.store);
-            let (disk, recovery) =
-                tokio::task::spawn_blocking(move || Disk::open(Path::new(&dir), store))
-                    .await
-                    .map_err(io::Error::other)??;
-            let seconds = format!("{:.3}", opening.elapsed().as_secs_f64());
+            // Both disk I/O and the index rebuild leave the loop free for
+            // health probes. The recovered node moves to its owner once.
+            let id = NodeId(node.id);
+            let ring = config.ring();
+            let dir = node.data_dir.clone();
+            let (disk, mut recovered, records, table, index) =
+                tokio::task::spawn_blocking(move || {
+                    let (disk, recovery) = Disk::open(Path::new(&dir), node_config.store)?;
+                    let table = opening.elapsed();
+                    let building = Instant::now();
+                    let records = recovery.records.len();
+                    let recovered = Node::recover(
+                        id,
+                        ring,
+                        node_config,
+                        recovery.records,
+                        recovery.metadata,
+                        recovery.purges,
+                    );
+                    Ok::<_, io::Error>((disk, recovered, records, table, building.elapsed()))
+                })
+                .await
+                .map_err(io::Error::other)??;
             log!(
                 Info,
                 "recovered the store",
                 node = node.id,
-                records = recovery.records.len(),
-                seconds = seconds
+                records = records,
+                table_seconds = format!("{:.3}", table.as_secs_f64()),
+                index_seconds = format!("{:.3}", index.as_secs_f64()),
+                seconds = format!("{:.3}", opening.elapsed().as_secs_f64())
             );
-            let id = NodeId(node.id);
             let me = config
                 .peers()
                 .into_iter()
@@ -233,14 +249,6 @@ pub async fn run_with(
                     ..peer
                 })
                 .expect("a node is in cluster.nodes");
-            let mut recovered = Node::recover(
-                id,
-                config.ring(),
-                node_config,
-                recovery.records,
-                recovery.metadata,
-                recovery.purges,
-            );
             // A node whose disk shows an earlier run forgot the changes it
             // had learned of then.
             if disk.run() > 1 {

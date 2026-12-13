@@ -59,6 +59,16 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("a replay leaves restored extents free",
+     [(STORE, "false }); store }", "true }); store }")]),
+    ("a replay allocates a slot already occupied",
+     [(STORE, "state.slots[(offset / class.size) as usize].is_none()", "true")]),
+    ("an ownership scan scores the whole store on one tick",
+     [(STORE, "for _ in 0..limit {", "for _ in 0..usize::MAX {")]),
+    ("ownership marks apply before fallback ends",
+     [(STORE, "self.prioritize = expired;", "self.prioritize = true;")]),
+    ("a later write leaves an old expiry behind",
+     [(NODE, "self.changed_at.remove(&(old.at, key.clone()));", "")]),
     ("the home plans an entire large hit",
      [(NODE, "last - first >= self.config.read_ahead.max(1)", "false")]),
     ("a streaming GET admits the whole body at its head",
@@ -202,7 +212,7 @@ MUTANTS = [
     (
         "fallback outside the fallback window",
         [(NODE, "if self.now >= *until {\n            return None;\n        }", ""),
-         (NODE, "self.previous = None;\n            // Blocks placed elsewhere", "// Blocks placed elsewhere")],
+         (NODE, "self.previous = None;", "")],
     ),
     (
         "owned blocks are evicted before disowned ones",
@@ -269,11 +279,11 @@ MUTANTS = [
     ),
     (
         "disowned marks outlive their blocks",
-        [(STORE, "Some(entry) if entry.seq != seq || entry.queue == Queue::None => {}", "Some(entry) if entry.queue == Queue::None => {}")],
+        [(STORE, "Some(entry) if entry.seq != seq => {}", "")],
     ),
     (
         "a ring change leaves disowned marks",
-        [(STORE, "pub fn clear_disowned(&mut self) {\n        self.disowned.clear();\n    }", "pub fn clear_disowned(&mut self) {}")],
+        [(STORE, "self.disowned.clear();", "")],
     ),
     (
         "fill runs cross placements",
@@ -1241,7 +1251,7 @@ MUTANTS = [
     ),
     (
         "a change is forgotten before S3 requests sent earlier answer",
-        [(NODE, "let kept = self.config.fallback_window.max(self.config.origin_timeout);",
+        [(NODE, "let kept = self.config.fallback_window.max(self.config.origin_timeout).max(self.config.peer_timeout);",
                 "let kept = self.config.fallback_window;")],
     ),
     (

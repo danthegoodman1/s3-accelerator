@@ -477,6 +477,8 @@ pub struct Node {
     /// answer or S3's event: metadata validated before one, a previous
     /// home's or S3's, is stale.
     written: BTreeMap<ObjectKey, Change>,
+    /// Exactly one timestamp per retained change, ordered for expiry.
+    changed_at: BTreeSet<(Time, ObjectKey)>,
     /// When this node restarted, if it ran before: it forgot the changes
     /// it had learned of, so a previous home's metadata validated before
     /// then may be stale.
@@ -720,6 +722,11 @@ struct Holds {
 
 impl Node {
     pub fn new(id: NodeId, ring: Ring, config: Config) -> Node {
+        let store = Store::new(config.store);
+        Self::with_store(id, ring, config, store)
+    }
+
+    fn with_store(id: NodeId, ring: Ring, config: Config, store: Store) -> Node {
         assert!(
             config.layout.block_size() <= config.store.max_slot,
             "blocks of {} bytes exceed the largest slot",
@@ -733,6 +740,7 @@ impl Node {
             previous: None,
             unreachable: BTreeSet::new(),
             written: BTreeMap::new(),
+            changed_at: BTreeSet::new(),
             restarted: None,
             events: BTreeMap::new(),
             read_counts: BTreeMap::new(),
@@ -743,7 +751,7 @@ impl Node {
             spots: BTreeMap::new(),
             purges: BTreeMap::new(),
             next_purge: 1,
-            store: Store::new(config.store),
+            store,
             doorkeeper: Doorkeeper::new(config.doorkeeper_window),
             config,
             objects: BTreeMap::new(),
@@ -785,7 +793,39 @@ impl Node {
         metadata: impl IntoIterator<Item = (ObjectKey, Option<Meta>)>,
         purges: impl IntoIterator<Item = (ObjectKey, Vec<NodeId>)>,
     ) -> Node {
-        let mut node = Node::new(id, ring, config);
+        let block_size = config.layout.block_size();
+        let mut replay = Store::replay(config.store);
+        let mut clears = Vec::new();
+        for Recovered {
+            location,
+            record,
+            checksum,
+            trusted,
+        } in records
+        {
+            let block = BlockKey {
+                version: record.version,
+                index: record.index,
+            };
+            let hash = block_hash(record.version, block_size, record.index);
+            let verify = (!trusted).then_some(checksum);
+            if record.len > block_size
+                || !replay.restore(block, location, record.len, hash, record.placement, verify)
+            {
+                clears.push(Action::Clear { location });
+            }
+        }
+        let mut node = Self::with_store(id, ring, config, replay.finish());
+        for (block, _) in node.store.blocks() {
+            node.versions
+                .entry(block.version)
+                .or_insert(Version {
+                    refs: 0,
+                    name: None,
+                })
+                .refs += 1;
+            node.recovered.insert(block.version.key);
+        }
         // The last record of each purge holds the nodes it still waits on;
         // the first tick tells them again.
         for (key, nodes) in purges {
@@ -810,37 +850,7 @@ impl Node {
                 }
             }
         }
-        let block_size = node.config.layout.block_size();
-        for recovered in records {
-            let Recovered {
-                location,
-                record,
-                checksum,
-                trusted,
-            } = recovered;
-            let version = record.version;
-            node.versions.entry(version).or_insert(Version {
-                refs: 0,
-                name: None,
-            });
-            let block = BlockKey {
-                version,
-                index: record.index,
-            };
-            let hash = block_hash(version, block_size, record.index);
-            let verify = (!trusted).then_some(checksum);
-            let restored = record.len <= block_size
-                && node
-                    .store
-                    .restore(block, location, record.len, hash, record.placement, verify);
-            if restored {
-                node.refer(version);
-                node.recovered.insert(version.key);
-            } else {
-                node.forget_if_unused(version);
-                node.actions.push(Action::Clear { location });
-            }
-        }
+        node.actions.extend(clears);
         node
     }
 
@@ -1871,7 +1881,7 @@ impl Node {
         };
         self.previous = Some((previous, until));
         self.unreachable.clear();
-        self.store.clear_disowned();
+        self.store.begin_resize();
         // An event under way is done once the new ring's home hears too.
         let events: Vec<EventId> = self.events.keys().copied().collect();
         for event in events {
@@ -1889,6 +1899,7 @@ impl Node {
         }
         let until = Time(self.now.0 + self.config.fallback_window);
         self.previous = Some((before, until));
+        self.store.begin_resize();
         self.unreachable.clear();
     }
 
@@ -1897,16 +1908,39 @@ impl Node {
     /// stale. A change is kept while either may still arrive: through the
     /// fallback window, and while an S3 request sent before it may answer.
     fn changed(&mut self, key: &ObjectKey) {
-        let kept = self.config.fallback_window.max(self.config.origin_timeout);
+        // A write burst can exceed the tick budget. Pay for at most one
+        // expired entry per insert too, so the backlog cannot grow.
+        self.expire_changes(1);
+        let change = Change {
+            at: self.now,
+            next: OriginRequestId(self.next_origin),
+        };
+        if let Some(old) = self.written.insert(key.clone(), change) {
+            self.changed_at.remove(&(old.at, key.clone()));
+        }
+        self.changed_at.insert((self.now, key.clone()));
+    }
+
+    /// Expiration is amortized across ticks. Retaining a marker longer
+    /// than its horizon is conservative, forgetting one early is unsafe.
+    fn expire_changes(&mut self, limit: usize) {
+        let kept = self
+            .config
+            .fallback_window
+            .max(self.config.origin_timeout)
+            .max(self.config.peer_timeout);
         let horizon = self.now.0.saturating_sub(kept);
-        self.written.retain(|_, written| written.at.0 >= horizon);
-        self.written.insert(
-            key.clone(),
-            Change {
-                at: self.now,
-                next: OriginRequestId(self.next_origin),
-            },
-        );
+        for _ in 0..limit {
+            if self
+                .changed_at
+                .first()
+                .is_none_or(|(at, _)| at.0 >= horizon)
+            {
+                break;
+            }
+            let (_, key) = self.changed_at.pop_first().expect("expired key");
+            self.written.remove(&key);
+        }
     }
 
     /// The node that owned `placement` before the last ring change, while
@@ -1936,11 +1970,13 @@ impl Node {
             .is_some_and(|(_, until)| *until <= self.now)
         {
             self.previous = None;
-            // Blocks placed elsewhere now go before any this node owns.
-            let (ring, id) = (&self.ring, self.id);
-            self.store
-                .disown(|placement| ring.owner(placement) == Some(id));
         }
+        self.expire_changes(1024);
+        let (ring, id) = (&self.ring, self.id);
+        self.store
+            .check_ownership(1024, self.previous.is_none(), |placement| {
+                ring.owner(placement) == Some(id)
+            });
         self.tick_purges(now);
         let expired: Vec<OriginRequestId> = self
             .origins
@@ -3900,6 +3936,38 @@ mod tests {
         assert_eq!(node.next_admission(origin), None);
         node.on_stream_progress(origin);
         assert!(writes(&node.drain()).is_empty());
+    }
+
+    #[test]
+    fn write_markers_keep_only_the_latest_deadline_and_expire_in_batches() {
+        let mut config = config(16);
+        config.fallback_window = 2;
+        config.origin_timeout = 5;
+        config.peer_timeout = 10;
+        let ring = Ring::new(
+            1,
+            vec![Member {
+                id: NodeId(0),
+                weight: NonZeroU32::MIN,
+            }],
+        );
+        let mut node = Node::new(NodeId(0), ring, config);
+        for index in 0..2048 {
+            node.on_write(Time(1), &key(&index.to_string()));
+        }
+        for time in 2..=9 {
+            node.on_write(Time(time), &key("0"));
+        }
+        assert_eq!(node.changed_at.len(), 2048);
+        node.on_tick(Time(11));
+        assert_eq!(node.written.len(), 2048);
+        node.on_tick(Time(12));
+        assert_eq!(node.written.len(), 1024);
+        node.on_tick(Time(13));
+        assert_eq!(node.written.len(), 1);
+        assert_eq!(node.written[&key("0")].at, Time(9));
+        node.on_tick(Time(20));
+        assert!(node.written.is_empty() && node.changed_at.is_empty());
     }
 
     /// A warm check that went out before a write through the home, and
