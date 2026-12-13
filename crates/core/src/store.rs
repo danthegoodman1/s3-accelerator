@@ -300,8 +300,9 @@ impl Store {
     }
 
     /// Reserves a slot for a block about to fill, evicting blocks as needed.
-    /// Returns `None` when every candidate is pinned or filling; the owner
-    /// then serves the block without storing it.
+    /// Returns `None` when no victim is eligible, including when a resize
+    /// has yet to rule out a higher-priority victim. The owner then serves
+    /// the block without storing it.
     pub fn reserve(
         &mut self,
         key: BlockKey,
@@ -526,16 +527,12 @@ impl Store {
             return;
         };
         let mut entries = self.blocks.range((start, Bound::Unbounded));
-        for _ in 0..limit {
-            let Some((&key, entry)) = entries.next() else {
-                self.scan = None;
-                return;
-            };
+        for (_, entry) in entries.by_ref().take(limit) {
             if !owned(entry.placement) {
                 self.disowned.push_back((entry.location, entry.seq));
             }
-            self.scan = Some(Bound::Excluded(key));
         }
+        self.scan = entries.next().map(|(&key, _)| Bound::Included(key));
     }
 
     #[cfg(test)]
@@ -567,6 +564,11 @@ impl Store {
                 Some(_) => return Some(self.evict(key, true).extent),
                 None => {}
             }
+        }
+        // The window may have elapsed before the pass finished. Keep
+        // owned blocks until all higher-priority victims are accounted for.
+        if self.scan.is_some() {
+            return None;
         }
         self.evict_by_frequency()
     }
@@ -926,7 +928,7 @@ mod tests {
         store.disown(|_| false);
         store.hit(key(0));
         store.begin_resize();
-        store.check_ownership(1, true, |_| true);
+        store.check_ownership(8, true, |_| true);
         fill(&mut store, 8, 16).unwrap();
         assert_eq!(evicted(&mut store), [key(1)]);
     }
@@ -1079,6 +1081,22 @@ mod tests {
         assert_eq!(fill(&mut store, 6, 4), Some(at(2, 0)));
         assert_eq!(store.block_at(at(4, 0)), Some(key(2)));
         assert_eq!(store.block_at(at(1, 8)), Some(key(1)));
+    }
+
+    #[test]
+    fn an_unfinished_pass_preserves_eviction_priority() {
+        let mut store = store();
+        for i in 0..8 {
+            store.reserve(key(i), 16, i, PlacementHash(i)).unwrap();
+            store.filled(key(i));
+        }
+        store.begin_resize();
+        store.check_ownership(4, true, |p| p.0 != 7);
+        assert!(fill(&mut store, 8, 16).is_none());
+        assert!(evicted(&mut store).is_empty());
+        store.check_ownership(4, true, |p| p.0 != 7);
+        fill(&mut store, 8, 16).unwrap();
+        assert_eq!(evicted(&mut store), [key(7)]);
     }
 
     #[test]

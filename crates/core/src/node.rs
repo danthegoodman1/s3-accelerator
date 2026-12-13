@@ -3557,6 +3557,13 @@ impl Node {
             self.stats.refused_budget += counted;
             return None;
         }
+        // A busy full cache can finish a long pass faster than ticks
+        // alone. Admission never waits for an unbounded ownership scan.
+        if self.previous.is_none() {
+            let (ring, id) = (&self.ring, self.id);
+            self.store
+                .check_ownership(8, true, |p| ring.owner(p) == Some(id));
+        }
         let location = self.store.reserve(block, len, hash, placement);
         // The new block refers to its version before evictions may drop
         // their versions' last references, which can include this one.
