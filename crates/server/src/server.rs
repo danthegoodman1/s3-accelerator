@@ -248,14 +248,7 @@ pub async fn run_with(
             }
             let disk = Arc::new(disk);
             disk.start_journal();
-            let engine = NodeEngine::new(
-                recovered,
-                origins,
-                peers.clone(),
-                disk,
-                config.addresses(),
-                metrics.clone(),
-            );
+            let engine = NodeEngine::new(recovered, origins, peers.clone(), disk, metrics.clone());
             admin.recovered(engine.clone());
             let address = &config.addresses()[&id];
             let own = tokio::net::lookup_host(address.as_str())
@@ -1446,8 +1439,8 @@ async fn pass(
             .send_head(node, &forward, request.len, connection.request_id())
             .await
         {
-            Ok(connection) => {
-                opened = Some((node, connection));
+            Ok((connection, route)) => {
+                opened = Some((node, connection, route));
                 break;
             }
             Err(failure) => {
@@ -1462,7 +1455,7 @@ async fn pass(
             }
         }
     }
-    let Some((node, mut to_node)) = opened else {
+    let Some((node, mut to_node, route)) = opened else {
         let response = error(503, "ServiceUnavailable", "no storage node answered");
         connection.write_response(&response, false).await?;
         return Ok(listed.is_some());
@@ -1594,7 +1587,7 @@ async fn pass(
         context.metrics.relay_cut(Side::Node);
     }
     if complete && body_read && !node_closes {
-        peers.keep(node, to_node);
+        peers.keep(node, to_node, &route);
     }
     Ok(complete && body_read)
 }

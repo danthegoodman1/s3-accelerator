@@ -59,6 +59,14 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("a gateway misses an endpoint change",
+     [(GATEWAY_ENGINE, "self.gateway.on_routes_changed(now, node, remote);", "")]),
+    ("a stale ring moves the endpoint back",
+     [(PEERS, "old.run > 0 && old.run >= route.run", "false")]),
+    ("an idle connection survives an endpoint change",
+     [(PEERS, "self.idle.borrow_mut().remove(&id);", "")]),
+    ("a busy connection returns to the old endpoint",
+     [(PEERS, "if !self.addresses.borrow().get(&node).is_some_and(|current| Self::same_endpoint(opened, current)) {return;}", "")]),
     ("the gateway ignores client cancellation",
      [(GATEWAY, "pub fn on_cancel(&mut self, id: ClientRequestId) {", "pub fn on_cancel(&mut self, id: ClientRequestId) { return;")]),
     ("an abandoned client leaves its exchanges running",

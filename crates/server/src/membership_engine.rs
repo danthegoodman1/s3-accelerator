@@ -192,9 +192,10 @@ pub fn leave(engine: &SharedMembership) {
 /// nothing: until its address resolves, they are lost, as gossip allows.
 fn refresh(engine: &SharedMembership) {
     let mut this = engine.borrow_mut();
-    let addresses = this.membership.addresses();
+    let addresses = this.membership.routes();
     this.peers.learn(&addresses);
-    for (id, address) in addresses {
+    for (id, route) in this.peers.routes() {
+        let address = route.address;
         let known = this
             .resolved
             .get(&id)
@@ -203,6 +204,7 @@ fn refresh(engine: &SharedMembership) {
             continue;
         }
         if let Ok(resolved) = address.parse::<SocketAddr>() {
+            this.resolving.remove(&id);
             this.resolved.insert(id, (address, resolved));
             continue;
         }
@@ -258,15 +260,12 @@ fn apply(engine: &SharedMembership) {
                 });
             }
             membership::Action::Ring(ring) => {
-                let (node, addresses) = {
-                    let this = engine.borrow();
-                    (this.node.clone(), this.membership.addresses())
-                };
+                let node = engine.borrow().node.clone();
                 let members: Vec<u64> = ring.members().iter().map(|member| member.id.0).collect();
                 let version = format!("{:016x}", ring.version());
                 let members = format!("{members:?}");
                 log!(Info, "adopted a ring", version = version, nodes = members);
-                NodeEngine::on_ring(&node, ring, addresses);
+                NodeEngine::on_ring(&node, ring);
             }
             membership::Action::Down(down) => {
                 let node = engine.borrow().node.clone();

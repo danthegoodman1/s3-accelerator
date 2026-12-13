@@ -235,7 +235,7 @@ async fn a_purge_during_rewrite_survives_a_crash() {
         let peers = Peers::new(cfg.addresses(), "test".into(), None, TcpConfig::default());
         let local = tokio::task::LocalSet::new();
         let _enter = local.enter();
-        let engine = NodeEngine::new(n, origins, peers, disk.clone(), cfg.addresses(), metrics);
+        let engine = NodeEngine::new(n, origins, peers, disk.clone(), metrics);
         // Cross the rewrite threshold while only the journal can make progress.
         NodeEngine::written(&engine, &other, true);
 

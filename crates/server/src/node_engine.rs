@@ -127,8 +127,6 @@ pub struct NodeEngine {
     tasks: BTreeMap<OriginRequestId, tokio::task::AbortHandle>,
     /// Entries appended to the metadata file since it was last synced.
     unsynced_metadata: bool,
-    /// Where each node in the ring is reached, for answering ring requests.
-    addresses: BTreeMap<NodeId, String>,
     /// The nodes membership holds down, which answers tell gateways of.
     down: Vec<NodeId>,
     events: Events,
@@ -182,18 +180,15 @@ struct Work {
 }
 
 impl NodeEngine {
-    /// A node started over `disk`. `addresses` say where the nodes of its
-    /// first ring are reached.
+    /// A node started over `disk`.
     pub fn new(
         node: Node,
         origins: Rc<Origins>,
         peers: Rc<Peers>,
         disk: Arc<Disk>,
-        addresses: BTreeMap<NodeId, String>,
         metrics: Arc<Metrics>,
     ) -> SharedNode {
         let engine = Rc::new(RefCell::new(NodeEngine {
-            addresses,
             down: Vec::new(),
             started: Instant::now(),
             metrics,
@@ -249,15 +244,14 @@ impl NodeEngine {
         engine.borrow().node.ring().clone()
     }
 
-    /// Membership changed the ring, whose nodes are reached at `addresses`.
-    pub fn on_ring(engine: &SharedNode, ring: Ring, addresses: BTreeMap<NodeId, String>) {
+    /// Membership changed the placement ring.
+    pub fn on_ring(engine: &SharedNode, ring: Ring) {
         let work = {
             let mut this = engine.borrow_mut();
             let now = this.now();
             if ring.version() != this.node.ring().version() {
                 this.metrics.ring_changed(false);
             }
-            this.addresses = addresses;
             this.node.on_ring(now, ring);
             this.pump()
         };
@@ -290,6 +284,7 @@ impl NodeEngine {
         Versions {
             ring: this.node.ring().version(),
             down: down_version(&this.down),
+            routes: Some(this.peers.revision(this.node.ring())),
         }
     }
 
@@ -1473,7 +1468,7 @@ async fn serve_connection(
             NodeRequest::Ring => Reply {
                 answer: NodeAnswer::Ring {
                     ring: NodeEngine::ring(engine),
-                    addresses: engine.borrow().addresses.clone(),
+                    addresses: engine.borrow().peers.routes(),
                     down: engine.borrow().down.clone(),
                 },
                 body: Vec::new(),

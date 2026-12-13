@@ -16,6 +16,7 @@ use crate::http::{
 };
 use crate::origin::{self, is_object_header};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use s3_accelerator_core::membership::Route;
 use s3_accelerator_core::node::{ObjectMeta, RangeRead, Read};
 use s3_accelerator_core::placement::{Member, NodeId, PlacementHash, Ring};
 use s3_accelerator_core::s3::{ETag, Method, ObjectKey, Request, ResponseHead};
@@ -57,6 +58,8 @@ const META_SIZE: &str = "x-accel-meta-size";
 const META_AGE: &str = "x-accel-meta-age";
 const META_HEADER: &str = "x-accel-meta-header";
 const RING: &str = "x-accel-ring";
+const ROUTES: &str = "x-accel-routes";
+const RUNS: &str = "x-accel-runs";
 const DOWN: &str = "x-accel-down";
 const RING_DOWN: &str = "x-accel-ring-down";
 const PASSED_ON: &str = "x-accel-passed-on";
@@ -154,7 +157,7 @@ pub enum NodeAnswer {
     /// its membership holds down.
     Ring {
         ring: Ring,
-        addresses: BTreeMap<NodeId, String>,
+        addresses: BTreeMap<NodeId, Route>,
         down: Vec<NodeId>,
     },
     /// S3's answer to a forwarded request. Its body follows, `length` bytes
@@ -454,6 +457,9 @@ pub fn encode_answer(answer: &NodeAnswer, versions: Versions) -> (u16, Vec<(Stri
         (RING.to_string(), format!("{:016x}", versions.ring)),
         (DOWN.to_string(), format!("{:016x}", versions.down)),
     ];
+    if let Some(routes) = versions.routes {
+        headers.push((ROUTES.into(), format!("{routes:016x}")));
+    }
     let status = match answer {
         NodeAnswer::Respond {
             head,
@@ -519,11 +525,25 @@ pub fn encode_answer(answer: &NodeAnswer, versions: Versions) -> (u16, Vec<(Stri
                 .members()
                 .iter()
                 .map(|member| {
-                    let address = addresses.get(&member.id).map_or("", String::as_str);
+                    let address = addresses
+                        .get(&member.id)
+                        .map_or("", |route| route.address.as_str());
                     format!("{}:{}@{address}", member.id.0, member.weight)
                 })
                 .collect();
             headers.push((RING_MEMBERS.to_string(), members.join(",")));
+            // Keep the old member grammar for rolling upgrades.
+            let runs = ring
+                .members()
+                .iter()
+                .map(|m| {
+                    addresses
+                        .get(&m.id)
+                        .map_or(0, |route| route.run)
+                        .to_string()
+                })
+                .collect::<Vec<_>>();
+            headers.push((RUNS.into(), runs.join(",")));
             200
         }
     };
@@ -549,6 +569,7 @@ fn unprefixed(headers: &[(String, String)]) -> Vec<(String, String)> {
 pub struct Versions {
     pub ring: u64,
     pub down: u64,
+    pub routes: Option<u64>,
 }
 
 /// The versions of the node that answered. A node that names no down
@@ -558,6 +579,7 @@ pub fn versions(headers: &[(String, String)]) -> Option<Versions> {
     Some(Versions {
         ring: hex(RING)?,
         down: hex(DOWN).unwrap_or(0),
+        routes: hex(ROUTES),
     })
 }
 
@@ -615,6 +637,7 @@ pub fn decode_answer(status: u16, headers: &[(String, String)]) -> Result<NodeAn
         "ring" => {
             let version = versions(headers).ok_or_else(|| format!("no {RING}"))?.ring;
             let mut addresses = BTreeMap::new();
+            let mut runs = header(headers, RUNS).unwrap_or("").split(',');
             let members = field(RING_MEMBERS)?
                 .split(',')
                 .filter(|member| !member.is_empty())
@@ -625,8 +648,15 @@ pub fn decode_answer(status: u16, headers: &[(String, String)]) -> Result<NodeAn
                             id: NodeId(id.parse().ok()?),
                             weight: weight.parse().ok()?,
                         };
+                        let run = runs.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                         if !address.is_empty() {
-                            addresses.insert(member.id, address.to_string());
+                            addresses.insert(
+                                member.id,
+                                Route {
+                                    address: address.to_string(),
+                                    run,
+                                },
+                            );
                         }
                         Some(member)
                     });
@@ -875,8 +905,20 @@ mod tests {
         };
         let ring = Ring::new(0xfeed, vec![member(1, 2), member(7, 1)]);
         let addresses = BTreeMap::from([
-            (NodeId(1), "10.0.0.1:9100".to_string()),
-            (NodeId(7), "cache-7.internal:9100".to_string()),
+            (
+                NodeId(1),
+                Route {
+                    address: "10.0.0.1:9100".into(),
+                    run: 1,
+                },
+            ),
+            (
+                NodeId(7),
+                Route {
+                    address: "cache-7.internal:9100".into(),
+                    run: 7,
+                },
+            ),
         ]);
         for answer in [
             NodeAnswer::Respond {
@@ -932,9 +974,24 @@ mod tests {
                 NodeAnswer::Ring { ring, .. } => ring.version(),
                 _ => 0xabc,
             };
-            let stamp = Versions { ring, down: 0xdef };
+            let stamp = Versions {
+                ring,
+                down: 0xdef,
+                routes: Some(123),
+            };
             let (status, headers) = encode_answer(&answer, stamp);
             assert_eq!(versions(&headers), Some(stamp));
+            if matches!(answer, NodeAnswer::Ring { .. }) {
+                let mut legacy = headers.clone();
+                legacy.retain(|(name, _)| name != RUNS && name != ROUTES);
+                assert_eq!(versions(&legacy).unwrap().routes, None);
+                let NodeAnswer::Ring { addresses, .. } = decode_answer(status, &legacy).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(addresses[&NodeId(7)].address, "cache-7.internal:9100");
+                assert_eq!(addresses[&NodeId(7)].run, 0);
+            }
             assert_eq!(decode_answer(status, &headers), Ok(answer));
         }
     }

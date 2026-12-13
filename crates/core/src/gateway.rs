@@ -129,6 +129,8 @@ pub struct Gateway {
     hot: BTreeMap<PlacementHash, (Vec<NodeId>, Time, usize)>,
     /// When the gateway last asked a node for its ring, until it arrives.
     fetching_ring: Option<Time>,
+    /// Limit requests to a peer that still advertises a stale route.
+    route_fetches: BTreeMap<NodeId, (u64, Time)>,
     /// Whether a node has answered the gateway. Until one does, the
     /// gateway asks the nodes it knows for a ring once a suspect window,
     /// last at `unheard_asked`.
@@ -271,6 +273,7 @@ impl Gateway {
             down_version: 0,
             down_fetched: None,
             fetching_ring: None,
+            route_fetches: BTreeMap::new(),
             heard: false,
             unheard_asked: None,
             actions: Vec::new(),
@@ -352,6 +355,24 @@ impl Gateway {
         }
         self.fetching_ring = Some(now);
         self.actions.push(Action::FetchRing { node: from });
+    }
+
+    /// A node reports a different route table without moving placements.
+    /// Some peers may be catching up. Keep ring discovery single-flight.
+    pub fn on_routes_changed(&mut self, now: Time, node: NodeId, revision: u64) {
+        if self
+            .route_fetches
+            .get(&node)
+            .is_some_and(|&(stamp, until)| stamp == revision && now < until)
+        {
+            return;
+        }
+        if self.fetching_ring.is_none() {
+            self.route_fetches
+                .insert(node, (revision, Time(now.0 + self.config.suspect_ttl)));
+            self.fetching_ring = Some(now);
+            self.actions.push(Action::FetchRing { node });
+        }
     }
 
     /// A ring fetch failed: the next answer with another version, or the
@@ -475,6 +496,7 @@ impl Gateway {
     pub fn on_tick(&mut self, now: Time) {
         self.now = self.now.max(now);
         self.suspects.retain(|_, until| *until > now);
+        self.route_fetches.retain(|_, (_, until)| *until > now);
         self.detours.retain(|_, until| *until > now);
         self.hot.retain(|_, (_, until, _)| *until > now);
         let oldest = self

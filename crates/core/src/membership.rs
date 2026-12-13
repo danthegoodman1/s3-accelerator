@@ -36,6 +36,14 @@ pub struct Peer {
     pub address: String,
 }
 
+/// A member's current endpoint. Run zero is a configuration hint or
+/// an address received from a peer predating route revisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub address: String,
+    pub run: u64,
+}
+
 impl Identity for Peer {
     type Addr = u64;
 
@@ -175,13 +183,21 @@ impl Membership {
     }
 
     /// Where each node in the ring is reached.
-    pub fn addresses(&self) -> BTreeMap<NodeId, String> {
+    pub fn routes(&self) -> BTreeMap<NodeId, Route> {
         self.down
             .values()
             .map(|(peer, _)| peer)
             .chain(self.up.values())
             .chain([&self.me])
-            .map(|peer| (NodeId(peer.id), peer.address.clone()))
+            .map(|peer| {
+                (
+                    NodeId(peer.id),
+                    Route {
+                        address: peer.address.clone(),
+                        run: peer.run,
+                    },
+                )
+            })
             .collect()
     }
 
@@ -480,6 +496,49 @@ mod tests {
             leaving: false,
             address: format!("node-{id}"),
         }
+    }
+
+    #[test]
+    fn a_higher_run_moves_only_the_endpoint() {
+        let one = peer(1);
+        let old = Peer { run: 1, ..peer(2) };
+        let new = Peer {
+            run: 2,
+            address: "replacement".into(),
+            ..peer(2)
+        };
+        let mut member = Membership::new(
+            Time(0),
+            one.clone(),
+            std::slice::from_ref(&old),
+            config(),
+            1,
+        );
+        let before = member.ring().clone();
+        for peer in [old, new] {
+            let time = Time(peer.run * 10);
+            let mut remote = Membership::new(time, peer, std::slice::from_ref(&one), config(), 2);
+            remote.join(time, &[NodeId(1)]);
+            for action in remote.drain() {
+                if let Action::Send { packet, .. } = action {
+                    member.on_packet(time, &packet);
+                }
+            }
+            assert_eq!(member.ring(), &before);
+            assert!(
+                !member
+                    .drain()
+                    .iter()
+                    .any(|action| matches!(action, Action::Ring(_)))
+            );
+        }
+        assert_eq!(
+            member.routes()[&NodeId(2)],
+            Route {
+                address: "replacement".into(),
+                run: 2
+            }
+        );
     }
 
     /// Nodes wired together with a 5 ms network; `cut` nodes hear nothing

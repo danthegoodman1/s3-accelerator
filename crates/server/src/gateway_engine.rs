@@ -16,6 +16,7 @@ use crate::peers::{Exchanged, NodeBody, Peers};
 use crate::protocol::{self, Hint, NodeAnswer, NodeRequest, RequestId, Versions};
 use s3_accelerator_core::Time;
 use s3_accelerator_core::gateway::{self, ClientRequestId, Gateway, NodeRequestId};
+use s3_accelerator_core::membership::Route;
 use s3_accelerator_core::node::{HotHint, Read};
 use s3_accelerator_core::placement::{NodeId, Placement, Ring};
 use s3_accelerator_core::s3::{ObjectKey, Request, ResponseHead};
@@ -64,7 +65,7 @@ pub enum Shared {
     Ring {
         from: u64,
         ring: Ring,
-        addresses: BTreeMap<NodeId, String>,
+        addresses: BTreeMap<NodeId, Route>,
         down: Vec<NodeId>,
     },
 }
@@ -359,11 +360,20 @@ impl GatewayEngine {
         let work = {
             let mut this = engine.borrow_mut();
             let now = this.now();
-            this.gateway
-                .on_ring_version(now, node, versions.ring, versions.down);
+            this.observe_versions(now, node, versions);
             this.pump()
         };
         start(engine, work);
+    }
+
+    fn observe_versions(&mut self, now: Time, node: NodeId, versions: Versions) {
+        self.gateway
+            .on_ring_version(now, node, versions.ring, versions.down);
+        if let Some(remote) = versions.routes
+            && remote != self.peers.revision(self.gateway.ring())
+        {
+            self.gateway.on_routes_changed(now, node, remote);
+        }
     }
 
     /// Lets the gateway fail over from nodes that time out.
@@ -555,8 +565,7 @@ fn start(engine: &SharedGateway, work: Work) {
                     }
                 }
                 if let Some(versions) = versions {
-                    this.gateway
-                        .on_ring_version(now, node, versions.ring, versions.down);
+                    this.observe_versions(now, node, versions);
                 }
                 this.pump()
             };
@@ -734,8 +743,14 @@ mod tests {
                             hot: vec![],
                             s3_error: false,
                         };
-                        let (status, headers) =
-                            encode_answer(&answer, Versions { ring: 1, down: 0 });
+                        let (status, headers) = encode_answer(
+                            &answer,
+                            Versions {
+                                ring: 1,
+                                down: 0,
+                                routes: None,
+                            },
+                        );
                         peer.write_response_head(status, &headers, Framing::Length(len), true)
                             .await
                             .unwrap();

@@ -9,8 +9,9 @@ use crate::tls::Connector;
 use bytes::Bytes;
 use rustix::io::Errno;
 use rustix::net::RecvFlags;
-use s3_accelerator_core::placement::NodeId;
-use std::cell::RefCell;
+use s3_accelerator_core::membership::Route;
+use s3_accelerator_core::placement::{NodeId, Ring};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
@@ -61,7 +62,8 @@ pub fn cluster_timers(socket: &impl AsRawFd, tcp: TcpConfig) {
 pub struct Peers {
     /// Where each node listens, as the config and rings tell, and the
     /// secret the cluster shares.
-    addresses: RefCell<BTreeMap<NodeId, String>>,
+    addresses: RefCell<BTreeMap<NodeId, Route>>,
+    revision: Cell<Option<(u64, u64)>>,
     secret: Rc<str>,
     /// Nodes take members over mutual TLS when set.
     tls: Option<Connector>,
@@ -72,6 +74,7 @@ pub struct Peers {
 /// A node's answer whose body is still in its connection: its first bytes
 /// read with the head, and the rest in the socket.
 pub struct NodeBody {
+    route: Route,
     node: NodeId,
     connection: Connection,
     /// Body bytes still unread, those read with the head among them.
@@ -134,7 +137,13 @@ impl Peers {
         tcp: TcpConfig,
     ) -> Rc<Peers> {
         Rc::new(Peers {
-            addresses: RefCell::new(addresses),
+            addresses: RefCell::new(
+                addresses
+                    .into_iter()
+                    .map(|(id, address)| (id, Route { address, run: 0 }))
+                    .collect(),
+            ),
+            revision: Cell::new(None),
             secret,
             tls,
             tcp,
@@ -144,10 +153,63 @@ impl Peers {
 
     /// Learns where nodes are reached, such as nodes that joined after the
     /// config was written.
-    pub fn learn(&self, addresses: &BTreeMap<NodeId, String>) {
+    pub fn learn(&self, addresses: &BTreeMap<NodeId, Route>) {
+        let mut known = self.addresses.borrow_mut();
+        for (&id, route) in addresses {
+            if known
+                .get(&id)
+                .is_some_and(|old| old == route || (old.run > 0 && old.run >= route.run))
+            {
+                continue;
+            }
+            // Confirming a configured endpoint for the first time leaves
+            // the socket that brought us the ring usable.
+            if let Some(previous) = known.insert(id, route.clone())
+                && !Self::same_endpoint(&previous, route)
+            {
+                self.idle.borrow_mut().remove(&id);
+            }
+            self.revision.set(None);
+        }
+    }
+
+    fn same_endpoint(opened: &Route, current: &Route) -> bool {
+        opened.address == current.address && (opened.run == 0 || opened.run == current.run)
+    }
+
+    pub fn routes(&self) -> BTreeMap<NodeId, Route> {
+        self.addresses.borrow().clone()
+    }
+
+    /// Calculated only after a ring or endpoint changes. Exclude members
+    /// kept just for fallback, which gateways cannot see in a ring reply.
+    pub fn revision(&self, ring: &Ring) -> u64 {
+        if let Some((version, stamp)) = self.revision.get()
+            && version == ring.version()
+        {
+            return stamp;
+        }
+        let known = self.addresses.borrow();
+        let mut bytes = Vec::new();
+        for member in ring.members() {
+            if let Some(route) = known.get(&member.id) {
+                bytes.extend_from_slice(&member.id.0.to_le_bytes());
+                bytes.extend_from_slice(&route.run.to_le_bytes());
+                bytes.extend_from_slice(route.address.as_bytes());
+                bytes.push(0);
+            }
+        }
+        let stamp = xxhash_rust::xxh3::xxh3_64(&bytes);
+        self.revision.set(Some((ring.version(), stamp)));
+        stamp
+    }
+
+    fn route(&self, node: NodeId) -> io::Result<Route> {
         self.addresses
-            .borrow_mut()
-            .extend(addresses.iter().map(|(&id, address)| (id, address.clone())));
+            .borrow()
+            .get(&node)
+            .cloned()
+            .ok_or_else(|| io::Error::other(format!("no address for node {}", node.0)))
     }
 
     /// Every node whose address this process knows.
@@ -169,10 +231,8 @@ impl Peers {
         request: &NodeRequest,
         id: Option<RequestId>,
     ) -> io::Result<Exchanged> {
-        let address = self.addresses.borrow().get(&node).cloned();
-        let address =
-            address.ok_or_else(|| io::Error::other(format!("no address for node {}", node.0)))?;
-        let address = address.as_str();
+        let route = self.route(node)?;
+        let address = route.address.as_str();
         let secret = &self.secret;
         let (answer, versions, len, connection) = match self.take_idle(node) {
             Some(connection) => match exchange_on(connection, request, secret, id).await {
@@ -182,6 +242,7 @@ impl Peers {
             None => exchange_on(self.connect(address).await?, request, secret, id).await?,
         };
         let body = NodeBody {
+            route,
             node,
             connection,
             len,
@@ -202,19 +263,15 @@ impl Peers {
         request: &NodeRequest,
         len: u64,
         id: Option<RequestId>,
-    ) -> io::Result<Connection> {
+    ) -> io::Result<(Connection, Route)> {
+        let route = self.route(node)?;
         let mut connection = match self.take_idle(node) {
             Some(connection) => connection,
-            None => {
-                let address = self.addresses.borrow().get(&node).cloned();
-                let address = address
-                    .ok_or_else(|| io::Error::other(format!("no address for node {}", node.0)))?;
-                self.connect(&address).await?
-            }
+            None => self.connect(&route.address).await?,
         };
         let head = protocol::request_head(request, &self.secret, id, len);
         connection.write_all(head.as_bytes()).await?;
-        Ok(connection)
+        Ok((connection, route))
     }
 
     /// A new connection to the node at `address`, with its handshake done.
@@ -234,7 +291,15 @@ impl Peers {
 
     /// Keeps a connection whose last answer was read in full for the next
     /// request.
-    pub fn keep(&self, node: NodeId, connection: Connection) {
+    pub fn keep(&self, node: NodeId, connection: Connection, opened: &Route) {
+        if !self
+            .addresses
+            .borrow()
+            .get(&node)
+            .is_some_and(|current| Self::same_endpoint(opened, current))
+        {
+            return;
+        }
         settle(&connection);
         self.idle
             .borrow_mut()
@@ -254,12 +319,7 @@ impl Peers {
     /// in full, and nothing past it, and otherwise closes it.
     pub fn idle(&self, body: NodeBody) {
         if body.len == 0 && body.connection.buffered().is_empty() {
-            settle(&body.connection);
-            self.idle
-                .borrow_mut()
-                .entry(body.node)
-                .or_default()
-                .push(body.connection);
+            self.keep(body.node, body.connection, &body.route);
         }
     }
 
@@ -330,4 +390,41 @@ async fn exchange_on(
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(0);
     Ok((answer, versions, len, connection))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn old_endpoints_cannot_reenter_the_pool() {
+        let peers = Peers::new(BTreeMap::new(), "s".into(), None, Default::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let node = NodeId(1);
+        let old = Route {
+            address: address.to_string(),
+            run: 1,
+        };
+        let new = Route {
+            address: "127.0.0.1:1".into(),
+            run: 2,
+        };
+        let learn = |route| peers.learn(&[(node, route)].into());
+        learn(old.clone());
+        let connect = || async { Connection::new(TcpStream::connect(address).await.unwrap()) };
+        peers.keep(node, connect().await, &old);
+        let busy = connect().await;
+        assert_eq!(peers.idle.borrow()[&node].len(), 1);
+        learn(new.clone());
+        assert!(!peers.idle.borrow().contains_key(&node));
+        peers.keep(node, busy, &old);
+        assert!(!peers.idle.borrow().contains_key(&node));
+        learn(old);
+        learn(Route {
+            address: "old-config".into(),
+            run: 0,
+        });
+        assert_eq!(peers.route(node).unwrap(), new);
+    }
 }

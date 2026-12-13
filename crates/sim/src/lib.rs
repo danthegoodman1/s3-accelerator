@@ -423,7 +423,7 @@ impl Options {
         }
     }
 
-    fn gateway_config(&self) -> gateway::Config {
+    pub fn gateway_config(&self) -> gateway::Config {
         let node = self.node_config();
         gateway::Config {
             layout: node.layout,
