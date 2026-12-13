@@ -494,20 +494,24 @@ On a single-node ring, the original home could serve a known 256 MiB body in one
 
 We tried two alternatives on the single-member ring with default CPU settings. **One range** asks for one 64 MiB range at a time. **Home prefix** returns the first 32 MiB of a known whole-object GET with the metadata, then plans subsequent ranges as usual. Each trial uses matching gateway and storage binaries. We kept the home prefix. Its measurements below come from the prototype, before wire negotiation. The committed server also checks that the gateway explicitly offered room for this range. An older gateway gets the metadata-only response.
 
-| Storage and trial | 16 readers p50 / p99, ms | GiB/s | One reader p50 / p99, ms | GiB/s | Mixed 4 KiB p99, ms | Mixed bulk GiB/s |
+| Storage and trial | 16 readers p50 / p99, ms | GiB/s | One reader p50 / p99, ms | GiB/s | Mixed p99, 4 KiB / 256 MiB, ms | Mixed bulk GiB/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| VM, original | 0.915 / 2.399 | 8.263 | 0.635 / 1.959 | 0.657 | 1.783 | 8.442 |
-| VM, updated | 0.947 / 4.383 | 8.608 | 1.079 / 1.783 | 1.061 | 1.983 | 8.501 |
-| VM, one range | 0.719 / 6.079 | 7.328 | 0.631 / 1.215 | 0.576 | 1.375 | 7.712 |
-| VM, home prefix | 0.815 / 2.639 | 8.612 | 0.891 / 1.991 | 1.053 | 1.855 | 8.435 |
-| Metal, original | 0.755 / 3.023 | 8.371 | 0.975 / 1.687 | 0.646 | 1.775 | 8.508 |
-| Metal, updated | 1.175 / 5.823 | 8.602 | 0.967 / 1.751 | 1.055 | 1.599 | 8.384 |
-| Metal, one range | 0.639 / 5.631 | 7.613 | 0.995 / 1.663 | 0.576 | 0.823 | 7.200 |
-| Metal, home prefix | 0.987 / 2.431 | 8.615 | 0.771 / 1.967 | 1.033 | 1.671 | 8.466 |
+| VM, original | 0.915 / 2.399 | 8.263 | 0.635 / 1.959 | 0.657 | 1.783 / 2.175 | 8.442 |
+| VM, updated | 0.947 / 4.383 | 8.608 | 1.079 / 1.783 | 1.061 | 1.983 / 2.159 | 8.501 |
+| VM, one range | 0.719 / 6.079 | 7.328 | 0.631 / 1.215 | 0.576 | 1.375 / 1.711 | 7.712 |
+| VM, home prefix | 0.815 / 2.639 | 8.612 | 0.891 / 1.991 | 1.053 | 1.855 / 2.095 | 8.435 |
+| Metal, original | 0.755 / 3.023 | 8.371 | 0.975 / 1.687 | 0.646 | 1.775 / 2.143 | 8.508 |
+| Metal, updated | 1.175 / 5.823 | 8.602 | 0.967 / 1.751 | 1.055 | 1.599 / 1.703 | 8.384 |
+| Metal, one range | 0.639 / 5.631 | 7.613 | 0.995 / 1.663 | 0.576 | 0.823 / 0.963 | 7.200 |
+| Metal, home prefix | 0.987 / 2.431 | 8.615 | 0.771 / 1.967 | 1.033 | 1.671 / 1.927 | 8.466 |
 
 One range improved mixed 4 KiB p99 on both machines. It cut throughput below the original for both one and 16 readers, and its 16-reader bulk p99 was still higher than the original.
 
 The home prefix reduced bulk p99 on both hosts at essentially the same throughput as the updated build. Each 256 MiB GET required eight node reads on both hosts. Compared with the original build, p99 at 16 readers improved on metal but was still 0.240 ms higher on the VM. The single-reader tests completed only 28–52 measured requests each, so their p99 is the slowest request. The server validates the range against the offer and the returned metadata. It retries a short response as a range, preserving the cursor for later bytes.
+
+**How close to line rate?** On metal, the home prefix delivered 74.0 Gb/s of payload for bulk GETs alone on a 75 Gb/s link. At nearly the same rate, first-byte p99 fell from 5.823 ms to 2.431 ms. Saving a round trip helped even at saturation.
+
+**When did both classes meet 1 ms p99?** In the mixed metal step, one range delivered 62.0 Gb/s of combined payload. The first byte arrived in under 1 ms for 79,570 of 79,986 short reads (99.48%) and 639 of 643 large GETs (99.38%). With the home prefix, combined throughput reached 72.9 Gb/s and those shares fell to 92.76% and 89.15%. The NIC's `bw_out_allowance_exceeded` counter was flat in the first case and rose in the second. These two runs changed both scheduling and throughput. They do not establish a safe bandwidth cap. Even at 65.4 Gb/s, the bulk-only one-range trial had 5.631 ms p99.
 
 #### Same offered load
 
