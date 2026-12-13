@@ -59,6 +59,8 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("a full hit rate hides first-use checksum checks",
+     [("crates/load/src/report.rs", "if verified > 0.0 {", "if false {")]),
     ("a large hit waits for a worker before sending cached bytes",
      [(NODE_ENGINE, "if disk.cached(*offset, first) {", "if false && disk.cached(*offset, first) {")]),
     ("a cold prefix blocks the node event loop",
