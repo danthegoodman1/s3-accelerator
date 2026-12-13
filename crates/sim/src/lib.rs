@@ -2752,6 +2752,7 @@ impl Simulator {
                 },
             ) => {
                 self.gateways[gateway].on_hot(now, hot);
+                self.ranges.remove(&(gateway, id));
                 self.gateways[gateway].on_node_metadata(now, id, meta);
                 self.gateways[gateway].on_ring_version(now, NodeId(node as u64), version, down);
                 self.drain_gateway(gateway)
@@ -3233,9 +3234,15 @@ impl Simulator {
                     read,
                     request,
                 } => {
-                    if let Read::Range(range) = &read {
-                        self.ranges
-                            .insert((gateway, id), (request, range.last - range.first + 1));
+                    // Include the space offered to the home until it
+                    // declines with metadata or the body is forwarded.
+                    let requested = match &read {
+                        Read::Range(range) => range.last - range.first + 1,
+                        Read::Object { first_part, .. } => *first_part,
+                        _ => 0,
+                    };
+                    if requested != 0 {
+                        self.ranges.insert((gateway, id), (request, requested));
                         let outstanding: u64 = self
                             .ranges
                             .iter()

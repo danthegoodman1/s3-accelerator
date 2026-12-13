@@ -46,6 +46,7 @@ const KIND: &str = "x-accel-read";
 const METHOD: &str = "x-accel-method";
 const STALE: &str = "x-accel-stale";
 const DIRECT: &str = "x-accel-direct";
+const FIRST_PART: &str = "x-accel-first-part";
 const ETAG: &str = "x-accel-etag";
 const SIZE: &str = "x-accel-size";
 const FIRST: &str = "x-accel-first";
@@ -296,6 +297,7 @@ fn encode<'r>(
             request,
             stale,
             direct,
+            first_part,
         }) => {
             add(KIND, &"object");
             let method = match request.method {
@@ -317,6 +319,9 @@ fn encode<'r>(
             }
             if *direct {
                 add(DIRECT, &"1");
+            }
+            if *first_part != 0 {
+                add(FIRST_PART, first_part);
             }
             &request.key
         }
@@ -442,6 +447,10 @@ pub fn decode_request(
                 request,
                 stale: header(headers, STALE).map(|etag| ETag(etag.to_string())),
                 direct: header(headers, DIRECT).is_some(),
+                first_part: match header(headers, FIRST_PART) {
+                    Some(_) => number(FIRST_PART)?,
+                    None => 0,
+                },
             }))
         }
         other => Err(format!("{KIND} {other}")),
@@ -818,11 +827,13 @@ mod tests {
             request: request.clone(),
             stale: Some(ETag("\"b\"".into())),
             direct: true,
+            first_part: 0,
         }));
         round_trip(NodeRequest::Read(Read::Object {
             request: Request::get(key()),
             stale: None,
             direct: false,
+            first_part: 32 << 20,
         }));
         round_trip(NodeRequest::Read(Read::Range(RangeRead {
             key: key(),

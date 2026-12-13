@@ -953,6 +953,31 @@ fn a_miss_within_the_read_ahead_window_stores_every_chunk() {
     assert_eq!(sim.summary().origin_requests, before);
 }
 
+/// A second gateway has no metadata. A known large GET on one member
+/// needs exactly the same number of reads as a gateway with metadata.
+#[test]
+fn a_home_returns_the_first_part_with_metadata() {
+    let mut options = Options::scenario();
+    options.nodes = 1;
+    options.gateways = 2;
+    options.chunk_blocks = 2;
+    options.read_ahead_chunks = 1;
+    options.immutable_admit_on_first_read = true;
+    let mut sim = Simulator::new(17, options);
+    let key = key(IMMUTABLE_BUCKET, "known");
+    sim.put(&key, 1024);
+    let (_, expected) = sim.read_through(0, Request::get(key.clone())).unwrap();
+    let before = sim.node_stats(0).reads;
+    let (head, body) = sim.read_through(1, Request::get(key)).unwrap();
+    assert_eq!(
+        (head.status, head.content_length, head.content_range),
+        (200, 1024, None)
+    );
+    assert_eq!(body, expected);
+    assert_eq!(sim.node_stats(0).reads - before, 16);
+    assert_eq!(sim.summary().peak_range_bytes, 128);
+}
+
 /// A home rewrites its metadata file, least recently used first, once the
 /// file holds twice the metadata capacity and at a clean shutdown: the
 /// file stays bounded, and a restart keeps the most recently used entries,

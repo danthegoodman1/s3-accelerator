@@ -52,6 +52,7 @@ fn cold(size: u64) -> Duration {
     let read = Read::Object {
         request: Request::get(key()),
         direct: false,
+        first_part: 0,
         stale: None,
     };
     node.on_request(Time(0), GatewayRequestId(0), read);

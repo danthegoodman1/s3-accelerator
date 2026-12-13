@@ -245,3 +245,12 @@ fn a_rejoining_node_probes_the_last_peer_even_when_it_goes_silent() {
     }
     assert_eq!(sim.node_ring(3), Some(vec![3]));
 }
+
+/// An interrupted first part used to replace the cursor of the full
+/// GET, stranding outstanding ranges or splicing them in the wrong order.
+#[test]
+fn a_cut_first_part_keeps_the_remaining_ranges_in_order() {
+    for seed in [3, 5, 308] {
+        Simulator::from_seed(seed).run().unwrap();
+    }
+}

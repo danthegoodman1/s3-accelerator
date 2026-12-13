@@ -58,6 +58,9 @@ pub enum Read {
         /// metadata and blocks alone: the gateway's way out of a read that
         /// keeps finding the object changed.
         direct: bool,
+        /// A single-node gateway can accept this many initial bytes of
+        /// a large GET with the metadata. Zero asks for metadata alone.
+        first_part: u64,
     },
     /// Bytes of one version, sent to the node that owns them.
     Range(RangeRead),
@@ -986,7 +989,10 @@ impl Node {
                 self.fetch(purpose, request);
             }
             Read::Object {
-                mut request, stale, ..
+                mut request,
+                stale,
+                first_part,
+                ..
             } => {
                 request.range = request.range.filter(|range| range.is_valid());
                 let waiting = Waiting {
@@ -994,6 +1000,7 @@ impl Node {
                         request,
                         stale,
                         direct: false,
+                        first_part,
                     },
                     arrived: now,
                     next_origin: OriginRequestId(self.next_origin),
@@ -2808,6 +2815,33 @@ impl Node {
                     .runs(key, meta.size, first, last)
                     .any(|(placement, _, _)| self.ring.owner(placement.hash()) != Some(self.id)));
         if beyond_home {
+            // On one member, the first range belongs here. A gateway
+            // that reserved space for it can avoid a second round trip.
+            if let Read::Object { first_part, .. } = self.waiting[&id].read
+                && first_part > 0
+                && first_part <= (self.config.read_ahead / 2).max(1)
+                && request.range.is_none()
+                && self.ring.members().len() == 1
+            {
+                let last = first_part - 1;
+                let head = ResponseHead {
+                    status: 206,
+                    content_length: first_part,
+                    content_range: Some(ContentRange {
+                        first: 0,
+                        last,
+                        size: meta.size,
+                    }),
+                    ..head
+                };
+                let body = BodyPlan {
+                    head,
+                    meta: Some(shared),
+                    first: 0,
+                    last,
+                };
+                return self.plan_body(id, key, &meta.etag, meta.size, body);
+            }
             self.waiting.remove(&id);
             let hot = self.hints.remove(&id).unwrap_or_default();
             self.actions.push(Action::Metadata {
@@ -3871,6 +3905,7 @@ mod tests {
                 request: Request::head(key("k")),
                 stale: None,
                 direct: false,
+                first_part: 0,
             };
             node.on_request(Time(10), GatewayRequestId(1), read.clone());
             node.drain();
@@ -3890,6 +3925,34 @@ mod tests {
     }
 
     #[test]
+    fn a_home_requires_an_offer_that_fits_before_returning_a_prefix() {
+        let member = Member {
+            id: NodeId(0),
+            weight: NonZeroU32::MIN,
+        };
+        let mut node = Node::new(NodeId(0), Ring::new(1, vec![member]), config(1));
+        let large = Meta {
+            size: 1024,
+            ..meta("known")
+        };
+        node.know(key("k"), large, Validated::at(Time(0), 0));
+        node.drain();
+        for first_part in [0, 129, 1024] {
+            node.on_request(
+                Time(1),
+                GatewayRequestId(first_part),
+                Read::Object {
+                    request: Request::get(key("k")),
+                    direct: false,
+                    stale: None,
+                    first_part,
+                },
+            );
+            assert!(matches!(node.drain().as_slice(), [Action::Metadata { .. }]));
+        }
+    }
+
+    #[test]
     fn a_first_fetch_admits_in_batches_and_a_purge_stops_it() {
         let mut config = config(16);
         config.default_policy.admit_on_first_read = true;
@@ -3902,6 +3965,7 @@ mod tests {
         let read = || Read::Object {
             request: Request::get(key("stream")),
             direct: false,
+            first_part: 0,
             stale: None,
         };
         node.on_request(Time(0), GatewayRequestId(1), read());
@@ -4027,6 +4091,7 @@ mod tests {
             request: Request::get(key("k")),
             stale: None,
             direct: false,
+            first_part: 0,
         };
         node.on_request(Time(700), GatewayRequestId(1), read);
         let fetches = node.drain().into_iter().any(
@@ -4060,6 +4125,7 @@ mod tests {
             request: Request::get(key("k")),
             stale: None,
             direct: false,
+            first_part: 0,
         };
         let etag = ETag("\"v1\"".into());
         node.on_request(Time(0), GatewayRequestId(1), read());
@@ -4162,6 +4228,7 @@ mod tests {
                 request: Request::head(key.clone()),
                 stale: None,
                 direct: false,
+                first_part: 0,
             };
             node.on_request(Time(150), GatewayRequestId(1), read);
             let asked = node.drain().into_iter().find_map(|action| match action {
@@ -4339,6 +4406,7 @@ mod tests {
                 request: Request::head(key(name)),
                 stale: None,
                 direct: false,
+                first_part: 0,
             };
             node.on_request(Time(1), GatewayRequestId(id as u64), read);
             let actions = node.drain();

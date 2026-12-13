@@ -212,6 +212,68 @@ enum What {
 }
 
 impl What {
+    /// Validate a partial response. A single-member home may return
+    /// the first range with metadata for a whole-object GET. In that
+    /// case the client gets the full head and a cursor for the rest.
+    fn accept_range(
+        &mut self,
+        layout: Layout,
+        head: &ResponseHead,
+        meta: Option<&ObjectMeta>,
+    ) -> Result<Option<(ResponseHead, Ahead)>, ()> {
+        let Self::Object(
+            Read::Object {
+                request,
+                first_part,
+                ..
+            },
+            _,
+        ) = self
+        else {
+            return self.answered_by(head).then_some(None).ok_or(());
+        };
+        if request.range.is_some() {
+            return Ok(None);
+        }
+        let len = *first_part;
+        let meta = meta.ok_or(())?;
+        if len == 0 || len >= meta.size || head.content_length != len {
+            return Err(());
+        }
+        let Answer::Body {
+            head: client,
+            first: 0,
+            last,
+        } = answer(request, &meta.etag, meta.size, &meta.headers)
+        else {
+            return Err(());
+        };
+        // Treat this as an ordinary range even on a short send. The
+        // whole-response retry path would replace the remaining cursor.
+        let range = Self::Range {
+            key: request.key.clone(),
+            etag: meta.etag.clone(),
+            size: meta.size,
+            runs: layout
+                .runs(&request.key, meta.size, 0, len - 1)
+                .map(|(placement, first, last)| (placement.hash(), first, last))
+                .collect(),
+        };
+        if !range.answered_by(head) {
+            return Err(());
+        }
+        let ahead = Ahead {
+            key: request.key.clone(),
+            etag: meta.etag.clone(),
+            size: meta.size,
+            next: len,
+            last,
+            tried: Vec::new(),
+        };
+        *self = range;
+        Ok(Some((client, ahead)))
+    }
+
     /// Whether a 206 carries exactly the bytes this part asked for.
     fn answered_by(&self, head: &ResponseHead) -> bool {
         match self {
@@ -550,11 +612,18 @@ impl Gateway {
             self.actions.push(Action::Discard { id: from });
             return self.fail_over(now, from, Some(head), false);
         }
-        if head.status == 206 && !part.what.answered_by(&head) {
-            // The node sent other bytes than those asked for.
-            self.actions.push(Action::Discard { id: from });
-            return self.fail_over(now, from, Some(ResponseHead::status(502)), false);
-        }
+        let prefix = if head.status == 206 {
+            let Ok(prefix) = part
+                .what
+                .accept_range(self.config.layout, &head, meta.as_ref())
+            else {
+                self.actions.push(Action::Discard { id: from });
+                return self.fail_over(now, from, Some(ResponseHead::status(502)), false);
+            };
+            prefix
+        } else {
+            None
+        };
         part.answer = Some(head.clone());
         let id = part.read;
         let read = self.reads.get_mut(&id).expect("a part's read exists");
@@ -565,7 +634,13 @@ impl Gateway {
                     self.cache
                         .insert(key, CachedMeta::new(meta, sent, now), *order);
                 }
-                self.start(id, head, VecDeque::from([from]));
+                if let Some((client, ahead)) = prefix {
+                    read.ahead = Some(ahead);
+                    self.start(id, client, VecDeque::from([from]));
+                    self.ask_ahead(id);
+                } else {
+                    self.start(id, head, VecDeque::from([from]));
+                }
             }
             Stage::Parts { .. } if head.status != 206 => {
                 // S3 refused the part: the client gets its answer, and
@@ -700,10 +775,20 @@ impl Gateway {
             sent: now,
             order: self.next_node_request,
         };
+        let first_part = if !direct
+            && request.method == Method::Get
+            && request.range.is_none()
+            && self.ring.members().len() == 1
+        {
+            (self.config.read_ahead / 2).max(1)
+        } else {
+            0
+        };
         let read = Read::Object {
             request,
             stale,
             direct,
+            first_part,
         };
         let placement = Placement::Home(&key).hash();
         match self.target(placement, &[]) {
@@ -1669,6 +1754,66 @@ mod tests {
         gateway.on_ring_version(Time(110), NodeId(0), gateway.ring().version(), 0);
         gateway.on_tick(Time(1_000));
         assert_eq!(finds(&mut gateway), 0);
+    }
+
+    #[test]
+    fn a_home_prefix_must_match_the_offered_range_and_metadata() {
+        let key = ObjectKey {
+            bucket: "b".into(),
+            key: "k".into(),
+        };
+        let part = |first_part| {
+            What::Object(
+                Read::Object {
+                    request: Request::get(key.clone()),
+                    first_part,
+                    stale: None,
+                    direct: false,
+                },
+                Placement::Home(&key).hash(),
+            )
+        };
+        let layout = Layout::new(64, 1);
+        let meta = ObjectMeta {
+            etag: ETag("v1".into()),
+            size: 600,
+            headers: vec![],
+            age: 0,
+        };
+        let head = ResponseHead {
+            status: 206,
+            etag: Some(meta.etag.clone()),
+            content_length: 128,
+            content_range: Some(ContentRange {
+                first: 0,
+                last: 127,
+                size: 600,
+            }),
+            headers: vec![],
+        };
+        for len in [0, 127, 129] {
+            assert!(part(len).accept_range(layout, &head, Some(&meta)).is_err());
+        }
+        assert!(part(128).accept_range(layout, &head, None).is_err());
+        let mut bad = head.clone();
+        bad.etag = Some(ETag("other".into()));
+        assert!(part(128).accept_range(layout, &bad, Some(&meta)).is_err());
+        for (first, last, size) in [(0, 127, 601), (1, 128, 600), (0, 126, 600)] {
+            let mut bad = head.clone();
+            bad.content_range = Some(ContentRange { first, last, size });
+            assert!(part(128).accept_range(layout, &bad, Some(&meta)).is_err());
+        }
+        let mut prefix = part(128);
+        let (client, rest) = prefix
+            .accept_range(layout, &head, Some(&meta))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(prefix, What::Range { .. }));
+        assert_eq!(
+            (client.status, client.content_length, client.content_range),
+            (200, 600, None)
+        );
+        assert_eq!((rest.next, rest.last), (128, 599));
     }
 
     #[test]
