@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="595" viewBox="0 0 1100 595" role="img" aria-labelledby="title desc">
+<title id="title">First-byte p99 by host and idle policy</title>
+<desc id="desc">Paired measurements with 16 connections to one storage node. Four KiB reads on their own, four KiB reads mixed with large transfers and 256 MiB reads each have a separate linear axis in milliseconds. See the accompanying tables for rates and medians.</desc>
+<rect width="1100" height="595" rx="16" fill="#f8fafc"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#14273d">
+<text x="32" y="43" font-size="25" font-weight="bold">First-byte p99 by host and idle policy</text>
+<text x="32" y="74" font-size="16" fill="#445974">16 connections, one storage node. Shorter bars mean less time to first byte.</text>
+<g font-size="16"><rect x="633" y="30" width="20" height="12" fill="#a5450b"/><text x="663" y="43">Original</text><rect x="765" y="30" width="20" height="12" fill="#007568"/><text x="795" y="43">Updated</text><rect x="894" y="30" width="20" height="12" fill="#3559a0"/><text x="924" y="43">Home prefix</text></g>
+<g font-size="16" fill="#445974">
+<text x="32" y="133">Storage</text><text x="32" y="154">Idle limit</text>
+</g>
+<path d="M32 171 H1068" stroke="#acbfd0"/><text x="32" y="203" font-size="17" font-weight="bold">VM</text><text x="32" y="225" font-size="16" fill="#445974">Default</text>
+<path d="M32 271 H1068" stroke="#acbfd0"/><text x="32" y="303" font-size="17" font-weight="bold">Metal</text><text x="32" y="325" font-size="16" fill="#445974">Default</text>
+<path d="M32 371 H1068" stroke="#acbfd0"/><text x="32" y="403" font-size="17" font-weight="bold">VM</text><text x="32" y="425" font-size="16" fill="#445974">10 µs</text>
+<path d="M32 446 H1068" stroke="#acbfd0"/><text x="32" y="478" font-size="17" font-weight="bold">Metal</text><text x="32" y="500" font-size="16" fill="#445974">10 µs</text>
+<text x="146" y="118" font-size="17" font-weight="bold">4 KiB range</text>
+<text x="146.0" y="153" font-size="15" fill="#445974" text-anchor="middle">0 ms</text><path d="M146.0 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="259.5" y="153" font-size="15" fill="#445974" text-anchor="middle">0.25 ms</text><path d="M259.5 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="373.0" y="153" font-size="15" fill="#445974" text-anchor="middle">0.5 ms</text><path d="M373.0 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<rect x="146" y="188" width="197.5" height="16" rx="2" fill="#a5450b"/><text x="350.5" y="202" fill="#a5450b" font-size="16" font-weight="bold">0.435</text>
+<rect x="146" y="213" width="198.4" height="16" rx="2" fill="#007568"/><text x="351.4" y="227" fill="#007568" font-size="16" font-weight="bold">0.437</text>
+<rect x="146" y="288" width="163.9" height="16" rx="2" fill="#a5450b"/><text x="316.9" y="302" fill="#a5450b" font-size="16" font-weight="bold">0.361</text>
+<rect x="146" y="313" width="189.3" height="16" rx="2" fill="#007568"/><text x="342.3" y="327" fill="#007568" font-size="16" font-weight="bold">0.417</text>
+<rect x="146" y="388" width="133.0" height="16" rx="2" fill="#a5450b"/><text x="286.0" y="402" fill="#a5450b" font-size="16" font-weight="bold">0.293</text>
+<rect x="146" y="413" width="128.5" height="16" rx="2" fill="#007568"/><text x="281.5" y="427" fill="#007568" font-size="16" font-weight="bold">0.283</text>
+<rect x="146" y="463" width="186.6" height="16" rx="2" fill="#a5450b"/><text x="339.6" y="477" fill="#a5450b" font-size="16" font-weight="bold">0.411</text>
+<rect x="146" y="488" width="163.9" height="16" rx="2" fill="#007568"/><text x="316.9" y="502" fill="#007568" font-size="16" font-weight="bold">0.361</text>
+<text x="461" y="118" font-size="17" font-weight="bold">4 KiB during 256 MiB GETs</text>
+<text x="461.0" y="153" font-size="15" fill="#445974" text-anchor="middle">0 ms</text><path d="M461.0 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="574.5" y="153" font-size="15" fill="#445974" text-anchor="middle">1.5 ms</text><path d="M574.5 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="688.0" y="153" font-size="15" fill="#445974" text-anchor="middle">3 ms</text><path d="M688.0 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<rect x="461" y="188" width="134.9" height="16" rx="2" fill="#a5450b"/><text x="602.9" y="202" fill="#a5450b" font-size="16" font-weight="bold">1.783</text>
+<rect x="461" y="213" width="150.0" height="16" rx="2" fill="#007568"/><text x="618.0" y="227" fill="#007568" font-size="16" font-weight="bold">1.983</text>
+<rect x="461" y="288" width="134.3" height="16" rx="2" fill="#a5450b"/><text x="602.3" y="302" fill="#a5450b" font-size="16" font-weight="bold">1.775</text>
+<rect x="461" y="313" width="121.0" height="16" rx="2" fill="#007568"/><text x="589.0" y="327" fill="#007568" font-size="16" font-weight="bold">1.599</text>
+<rect x="461" y="388" width="144.0" height="16" rx="2" fill="#a5450b"/><text x="612.0" y="402" fill="#a5450b" font-size="16" font-weight="bold">1.903</text>
+<rect x="461" y="413" width="185.2" height="16" rx="2" fill="#007568"/><text x="653.2" y="427" fill="#007568" font-size="16" font-weight="bold">2.447</text>
+<rect x="461" y="463" width="147.0" height="16" rx="2" fill="#a5450b"/><text x="615.0" y="477" fill="#a5450b" font-size="16" font-weight="bold">1.943</text>
+<rect x="461" y="488" width="136.1" height="16" rx="2" fill="#007568"/><text x="604.1" y="502" fill="#007568" font-size="16" font-weight="bold">1.799</text>
+<rect x="461" y="238" width="140.4" height="16" rx="2" fill="#3559a0"/><text x="608.4" y="252" fill="#3559a0" font-size="16" font-weight="bold">1.855</text>
+<rect x="461" y="338" width="126.4" height="16" rx="2" fill="#3559a0"/><text x="594.4" y="352" fill="#3559a0" font-size="16" font-weight="bold">1.671</text>
+<text x="776" y="118" font-size="17" font-weight="bold">256 MiB GET</text>
+<text x="776.0" y="153" font-size="15" fill="#445974" text-anchor="middle">0 ms</text><path d="M776.0 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="889.5" y="153" font-size="15" fill="#445974" text-anchor="middle">4 ms</text><path d="M889.5 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="1003.0" y="153" font-size="15" fill="#445974" text-anchor="middle">8 ms</text><path d="M1003.0 166 V518" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<rect x="776" y="188" width="68.1" height="16" rx="2" fill="#a5450b"/><text x="851.1" y="202" fill="#a5450b" font-size="16" font-weight="bold">2.399</text>
+<rect x="776" y="213" width="124.4" height="16" rx="2" fill="#007568"/><text x="907.4" y="227" fill="#007568" font-size="16" font-weight="bold">4.383</text>
+<rect x="776" y="288" width="85.8" height="16" rx="2" fill="#a5450b"/><text x="868.8" y="302" fill="#a5450b" font-size="16" font-weight="bold">3.023</text>
+<rect x="776" y="313" width="165.2" height="16" rx="2" fill="#007568"/><text x="948.2" y="327" fill="#007568" font-size="16" font-weight="bold">5.823</text>
+<rect x="776" y="388" width="89.9" height="16" rx="2" fill="#a5450b"/><text x="872.9" y="402" fill="#a5450b" font-size="16" font-weight="bold">3.167</text>
+<rect x="776" y="413" width="217.0" height="16" rx="2" fill="#007568"/><text x="1000.0" y="427" fill="#007568" font-size="16" font-weight="bold">7.647</text>
+<rect x="776" y="463" width="77.6" height="16" rx="2" fill="#a5450b"/><text x="860.6" y="477" fill="#a5450b" font-size="16" font-weight="bold">2.735</text>
+<rect x="776" y="488" width="121.6" height="16" rx="2" fill="#007568"/><text x="904.6" y="502" fill="#007568" font-size="16" font-weight="bold">4.287</text>
+<rect x="776" y="238" width="74.9" height="16" rx="2" fill="#3559a0"/><text x="857.9" y="252" fill="#3559a0" font-size="16" font-weight="bold">2.639</text>
+<rect x="776" y="338" width="69.0" height="16" rx="2" fill="#3559a0"/><text x="852.0" y="352" fill="#3559a0" font-size="16" font-weight="bold">2.431</text>
+<path d="M32 521 H1068" stroke="#acbfd0"/><text x="32" y="550" font-size="15" fill="#445974">Each column uses its own scale in milliseconds. The 10 µs limit applied to the client and the storage host.</text>
+<text x="32" y="575" font-size="15" fill="#445974">The home prefix trial ran only the bulk and mixed steps with the default idle policy.</text>
+</g></svg>

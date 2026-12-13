@@ -7,6 +7,7 @@ Runs the cluster on EC2 hosts with local NVMe, in front of a real S3 bucket, and
 - `loadtest` (Python 3.11+, standard library only) drives everything over SSH.
 - `crates/load` builds `s3-accelerator-load`, which seeds the dataset, runs a step from one client host, and writes the report.
 - `plans/` holds the plans: `smoke.toml` checks every part in 12 minutes, `full.toml` characterizes the cluster in 2 hours, and `soak.toml` runs 4 hours of mixed traffic with rolling restarts. `rate.toml` measures request rate with small and 4 KiB reads, best with `nodes_per_host` of 4 to 8; `bandwidth.toml` drives large hits to the nodes' line rate, for nodes such as `m8idn.32xlarge` (`-var node_type=m8idn.32xlarge -var node_count=2 -var client_type=c6in.16xlarge -var client_count=5`); `profile.toml` holds load steady for `perf`. All four read `full.toml`'s dataset.
+- [`latency.toml`](plans/latency.toml) measures time to first byte for the smoke dataset with full body verification. It reads the large keys twice with four connections and the small keys once before timing the hits. It measures short reads both alone and alongside 256 MiB transfers. The mixed step reports each class separately.
 - `settings.toml` sets the topology, TLS and cache.
 
 ## What you need
@@ -43,6 +44,14 @@ loadtest/loadtest ssh client-0 -L 9090:localhost:9090 -N
 ```
 
 Finish with `terraform destroy` in `loadtest/terraform`.
+
+## Compare warm reads across builds
+
+Keep the instances, dataset, cache sizes, placement, connections and load generator fixed. Start with the smoke dataset and run its two fill steps. Run the latency plan after deploying each server binary. Alternate the builds and keep each report. The first pass after an upgrade may verify every existing block, even at a 100% block hit rate. If the initial fills ran out of space in the fill budget, the first read after restart can also put keys back in the doorkeeper. The second pass gives them another chance at admission.
+
+For each timed step, check that every request succeeded, the node metrics show zero S3 reads and no increase in `s3accel_node_verified_blocks_total`, and the hosts read zero bytes from cache disks. The report shows a **Recovery checks** note when any recovered blocks needed checksum verification, even if all reads hit. If a counter moved, report that step separately. Check bandwidth allowance counters and the five-second network samples alongside p50 and p99. For burstable hosts, keep the two sides of a rate change separate. For example, [AWS lists](https://docs.aws.amazon.com/ec2/latest/instancetypes/so.html) a 4.687 Gb/s baseline and 12 Gb/s burst for i4i.2xlarge. A network saturated by concurrent readers can dominate tail latency. See the [paired results](../BENCHMARKS.md#time-to-first-byte-on-the-same-ec2-hosts).
+
+When the builds sustain different rates at the same concurrency, repeat the comparison with a fixed offered load. Set `rate` on `hits-large` to a number of GETs per second **per client host** that both builds can sustain. For one client, `rate = 30` offers 7.5 GiB/s. The generator includes delays from each request’s scheduled start, including timer rounding, so keep fixed-rate and closed-loop results separate.
 
 ## What each command does
 

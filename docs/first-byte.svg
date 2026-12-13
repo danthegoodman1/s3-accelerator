@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="670" viewBox="0 0 1100 670" role="img" aria-labelledby="title desc">
+<title id="title">Time to first byte on the same EC2 hosts</title>
+<desc id="desc">The median and 99th percentile of first-byte latency for warm reads. Mixing small reads with large transfers increases the latency of small reads.</desc>
+<rect width="1100" height="670" rx="16" fill="#f8fafc"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#14273d">
+<text x="32" y="43" font-size="25" font-weight="bold">Time to first byte on the same EC2 hosts</text>
+<text x="32" y="72" font-size="16" fill="#445974">16 connections to a sidecar gateway and two storage nodes. Each line runs from p50 to p99.</text>
+<g font-size="15" fill="#445974">
+<text x="32" y="112">Read</text><text x="243" y="112">Pass and build</text>
+<text x="951" y="112" text-anchor="end">p50</text><text x="1068" y="112" text-anchor="end">p99</text>
+<text x="427.0" y="112" text-anchor="middle">0.1 ms</text><path d="M427.0 125 V611" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="484.2" y="112" text-anchor="middle">0.2 ms</text><path d="M484.2 125 V611" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="559.8" y="112" text-anchor="middle">0.5 ms</text><path d="M559.8 125 V611" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="617.0" y="112" text-anchor="middle">1 ms</text><path d="M617.0 125 V611" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="674.2" y="112" text-anchor="middle">2 ms</text><path d="M674.2 125 V611" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="749.8" y="112" text-anchor="middle">5 ms</text><path d="M749.8 125 V611" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="807.0" y="112" text-anchor="middle">10 ms</text><path d="M807.0 125 V611" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+<text x="864.2" y="112" text-anchor="middle">20 ms</text><path d="M864.2 125 V611" stroke="#c5d5e5" stroke-dasharray="3 4"/>
+</g>
+<path d="M30 126 H1070" stroke="#acbfd0"/><text x="32" y="200" font-size="17" font-weight="bold">4 KiB range</text><text x="32" y="224" font-size="15" fill="#445974">16 connections</text>
+<g fill="#9c460f" font-size="16"><text x="243" y="161">Burst · original</text><path d="M516.8 155 H543.6" stroke="#9c460f" stroke-width="4" opacity="0.65"/><circle cx="516.8" cy="155" r="6"/><rect x="537.6" y="149" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="161">0.297 ms</text><text x="1068" y="161" font-weight="bold">0.411 ms</text></g></g>
+<g fill="#007363" font-size="16"><text x="243" y="194">Burst · updated</text><path d="M515.1 188 H540.4" stroke="#007363" stroke-width="4" opacity="0.65"/><circle cx="515.1" cy="188" r="6"/><rect x="534.4" y="182" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="194">0.291 ms</text><text x="1068" y="194" font-weight="bold">0.395 ms</text></g></g>
+<g fill="#9c460f" font-size="16"><text x="243" y="235">Later · original</text><path d="M514.6 229 H542.4" stroke="#9c460f" stroke-width="4" opacity="0.65"/><circle cx="514.6" cy="229" r="6"/><rect x="536.4" y="223" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="235">0.289 ms</text><text x="1068" y="235" font-weight="bold">0.405 ms</text></g></g>
+<g fill="#007363" font-size="16"><text x="243" y="268">Later · updated</text><path d="M515.1 262 H539.9" stroke="#007363" stroke-width="4" opacity="0.65"/><circle cx="515.1" cy="262" r="6"/><rect x="533.9" y="256" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="268">0.291 ms</text><text x="1068" y="268" font-weight="bold">0.393 ms</text></g></g>
+<path d="M30 288 H1070" stroke="#acbfd0"/><text x="32" y="362" font-size="17" font-weight="bold">4 KiB range</text><text x="32" y="386" font-size="15" fill="#445974">Mixed with 256 MiB GETs</text>
+<g fill="#9c460f" font-size="16"><text x="243" y="323">Burst · original</text><path d="M573.6 317 H738.9" stroke="#9c460f" stroke-width="4" opacity="0.65"/><circle cx="573.6" cy="317" r="6"/><rect x="732.9" y="311" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="323">0.591 ms</text><text x="1068" y="323" font-weight="bold">4.383 ms</text></g></g>
+<g fill="#007363" font-size="16"><text x="243" y="356">Burst · updated</text><path d="M571.9 350 H736.5" stroke="#007363" stroke-width="4" opacity="0.65"/><circle cx="571.9" cy="350" r="6"/><rect x="730.5" y="344" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="356">0.579 ms</text><text x="1068" y="356" font-weight="bold">4.255 ms</text></g></g>
+<g fill="#9c460f" font-size="16"><text x="243" y="397">Later · original</text><path d="M574.7 391 H736.5" stroke="#9c460f" stroke-width="4" opacity="0.65"/><circle cx="574.7" cy="391" r="6"/><rect x="730.5" y="385" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="397">0.599 ms</text><text x="1068" y="397" font-weight="bold">4.255 ms</text></g></g>
+<g fill="#007363" font-size="16"><text x="243" y="430">Later · updated</text><path d="M564.8 424 H725.2" stroke="#007363" stroke-width="4" opacity="0.65"/><circle cx="564.8" cy="424" r="6"/><rect x="719.2" y="418" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="430">0.531 ms</text><text x="1068" y="430" font-weight="bold">3.711 ms</text></g></g>
+<path d="M30 450 H1070" stroke="#acbfd0"/><text x="32" y="524" font-size="17" font-weight="bold">256 MiB GET</text><text x="32" y="548" font-size="15" fill="#445974">16 connections</text>
+<g fill="#9c460f" font-size="16"><text x="243" y="485">Burst · original</text><path d="M635.7 479 H786.2" stroke="#9c460f" stroke-width="4" opacity="0.65"/><circle cx="635.7" cy="479" r="6"/><rect x="780.2" y="473" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="485">1.255 ms</text><text x="1068" y="485" font-weight="bold">7.775 ms</text></g></g>
+<g fill="#007363" font-size="16"><text x="243" y="518">Burst · updated</text><path d="M628.0 512 H792.4" stroke="#007363" stroke-width="4" opacity="0.65"/><circle cx="628.0" cy="512" r="6"/><rect x="786.4" y="506" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="518">1.143 ms</text><text x="1068" y="518" font-weight="bold">8.383 ms</text></g></g>
+<g fill="#9c460f" font-size="16"><text x="243" y="559">Later · original</text><path d="M620.2 553 H772.6" stroke="#9c460f" stroke-width="4" opacity="0.65"/><circle cx="620.2" cy="553" r="6"/><rect x="766.6" y="547" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="559">1.039 ms</text><text x="1068" y="559" font-weight="bold">6.591 ms</text></g></g>
+<g fill="#007363" font-size="16"><text x="243" y="592">Later · updated</text><path d="M627.4 586 H765.9" stroke="#007363" stroke-width="4" opacity="0.65"/><circle cx="627.4" cy="586" r="6"/><rect x="759.9" y="580" width="12" height="12" rx="1"/><g text-anchor="end"><text x="951" y="592">1.135 ms</text><text x="1068" y="592" font-weight="bold">6.079 ms</text></g></g>
+<path d="M30 612 H1070" stroke="#acbfd0"/><text x="32" y="644" font-size="15" fill="#445974">Logarithmic scale. The later pair used the same instances after the bulk transfer rate dropped.</text>
+</g></svg>

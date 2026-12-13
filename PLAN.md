@@ -732,9 +732,8 @@ A large read's first byte waits for one node. The gateway asked for a large read
 Scope:
 - 16A The response starts once its first part answers, and the others' bodies follow in order. A part that fails afterwards, S3's 503 for a chunk's fill among them, ends the response early, as a failure past the first window already did, and the client's retry reads again.
 - 16B Rerun on AWS: the scale test's large and small hits.
-
-Later:
-- Ask for a large read's first megabyte as a part of its own, so its answer does not race the window's other bodies: one reader's first byte stays at 1.25 ms against a small object's 0.64 ms.
+- 16C Compare giving the first megabyte a separate request with sending the first cached bytes ahead of the worker. Measure small reads during large downloads.
+- 16D Measure one-member reads on a VM and bare metal. Save the metadata round trip when the gateway reserves room for the first range.
 
 Completion gate:
 First byte of 256 MiB hits falls on AWS at every concurrency, with throughput unchanged; tests, simulator sweep and planted bugs pass.
@@ -745,3 +744,5 @@ Status ledger:
 |---|---|---|---|
 | Complete | Work | 16A Start on the first part | `a_response_starts_on_its_first_parts_answer`; `s3s_errors_reach_the_client_and_a_nodes_own_go_to_the_next_candidate` now takes a throttled fill mid-read as a 503 or a response that ends early. 100,000 simulator seeds pass, and all 37 test binaries with `--include-ignored`. Planted bug: a response waits for every part of its first window, caught by the core's unit tests. |
 | Complete | Gate | 16B Rerun on AWS | `final`, on `v-plain`'s fleet: 256 MiB first byte at p50 from 1.64 to 1.25 ms at one connection, 1.78 to 1.20 ms at 16, 3.20 to 1.72 ms at 64 and 3.52 to 1.73 ms at 256, with 115.81, 115.29 and 107.82 GiB/s at 16, 64 and 256 connections. Small hits and 4 KiB ranges held. |
+| Complete | Test | 16C Measure first-byte priority | A separate request for the first block measured 1.215 / 8.447 ms p50 / p99 for 16 readers on two i4i.2xlarge hosts. Sending 8 KiB of resident data with the existing head saved 112 µs at p50 in both single-reader pairs. At 16 readers, bulk p99 moved in opposite directions. See [same-host results](BENCHMARKS.md#time-to-first-byte-on-the-same-ec2-hosts) and [pacing trials](BENCHMARKS.md#what-helped-time-to-first-byte). The earlier 192-member result covers a different fleet. |
+| Complete | Work | 16D Return the first range with metadata | A one-node gateway offers half its window on a full GET. Two gateways in the simulator read 1,024 bytes in 16 exchanges with a 128-byte window on the second GET. In the [same-host prototype](BENCHMARKS.md#bulk-reads-and-queueing), p99 at 16 readers fell from 4.383 to 2.639 ms on the VM and 5.823 to 2.431 ms on metal. The original VM build still had lower p99 at 2.399 ms. Review gate 6D remains open. |

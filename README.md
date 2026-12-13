@@ -54,7 +54,7 @@ Small objects are 4 to 256 KiB. Connections are per client.
 - **Misses** run at 78 to 100% of S3's own speed.
 - **Hosts vary.** Two identical fleets launched the same day differed up to fourfold. See [Tuning](#tuning).
 
-`loadtest/plans/scale.toml` reruns the test.
+[`loadtest/plans/scale.toml`](loadtest/plans/scale.toml) reruns this historical scale test. The [same-host latency comparison](BENCHMARKS.md#time-to-first-byte-on-the-same-ec2-hosts) covers two smaller fleets. With the bounded planner, 256 MiB reads on a single node had lower latency at [30 requests/s](BENCHMARKS.md#same-offered-load). At saturation, [returning the first range with metadata](BENCHMARKS.md#bulk-reads-and-queueing) helped. The VM still had higher p99 than the original build. [Core benchmarks](BENCHMARKS.md#bounded-planning-and-recovery) isolate planning and recovery costs.
 
 ## Quick start
 
@@ -120,18 +120,26 @@ sequenceDiagram
   participant S as S3
   C->>G: GET /bucket/key (SigV4)
   G->>G: check signature and grants
-  alt metadata cached
-    G->>O: blocks of chunk 3, If-Match etag
-  else first read
-    G->>H: metadata and the head or tail bytes
-    H->>S: GET (once, for every waiting reader)
-    S-->>H: metadata and bytes
-    H-->>G: metadata and bytes
-    G->>O: blocks of chunk 3, If-Match etag
+  alt first fetch from S3
+    G->>H: original request
+    H->>S: GET for the waiting readers
+    S-->>H: metadata and streaming body
+    H-->>G: relay bytes and admit complete blocks in batches
+    G-->>C: streaming response
+  else object already known
+    opt gateway needs metadata
+      G->>H: request
+      H-->>G: metadata, plus the first part for a single-node GET
+    end
+    loop while the client is reading
+      G->>O: ranges in the available window, If-Match ETag
+      O-->>G: cached blocks (sendfile)
+      G-->>C: next bytes in order (splice)
+    end
   end
-  O-->>G: blocks (sendfile)
-  G-->>C: response (splice)
 ```
+
+A home can answer a small request directly. For larger known reads, the gateway keeps up to 64 MiB in outstanding ranges by default, including the part it forwards. On a one-node deployment the home can send the first 32 MiB of a large GET with its metadata, saving a round trip. These bytes count against the window. The same limit applies after a short response. The client starts receiving bytes as soon as its first part answers. A disconnect cancels outstanding exchanges for that client.
 
 ### Partitioning
 
@@ -176,7 +184,7 @@ sequenceDiagram
   N-->>G: blocks
 ```
 
-A node sent `SIGUSR1` leaves the ring, keeps serving its old blocks for the window, then exits. A restarted node keeps its place and its disk, so rolling deploys keep the cache warm.
+A node sent `SIGUSR1` leaves the ring, keeps serving its old blocks for the window, then exits. A restarted node keeps its place and its disk, so rolling deploys keep the cache warm. A changed port propagates without moving blocks. The first upgrade from a slot table without a slab identity verifies existing blocks on first use.
 
 ### Hot-key replication
 
@@ -223,7 +231,7 @@ Set `admit_on_first_read = true` on a bucket that is nearly always reread, such 
 - Blocks are keyed by ETag, so a response never mixes two versions of an object.
 - Every fill after an object's first carries `If-Match`.
 - Writes go through the object's home, so a gateway sees its own writes.
-- Freshness is set per bucket: `immutable = true` never revalidates, and `ttl_ms` revalidates after that age. S3 event notifications can invalidate entries as objects change.
+- Immutable buckets skip revalidation. For mutable buckets, the home refreshes headers with a HEAD at `ttl_ms` expiry even when the ETag is unchanged. S3 events invalidate the home’s metadata. Existing gateway entries still follow their TTL.
 - 404s are never cached, and versioned reads go straight to S3.
 
 ## Operator guide
@@ -364,7 +372,9 @@ Keep the default when latency matters. Set `0` for batch jobs that want the last
 
 **Equal weights.** Give every node the same weight when you can. Nodes then rank keys by hash alone, which saved a tenth of each storage host's CPU in the scale test.
 
-**Hosts vary.** Load-test a new fleet before trusting it. In our tests, one fleet ran at a quarter of another identical fleet's speed. Compare hosts with each other and replace outliers. The load test's report shows each host's CPU, network, retransmissions and dropped packets. `ethtool -S` shows a network card's `allowance_exceeded` counters.
+**Hosts vary.** Load-test a new fleet before trusting it. In our tests, one fleet ran at a quarter of another identical fleet's speed. Compare hosts with each other and replace outliers. The load test's report shows each host's CPU, network, retransmissions and dropped packets. `ethtool -S` shows a network card's `allowance_exceeded` counters. Even on one fleet, a burstable host can change speed during a test. [Compare warmed builds](loadtest/README.md#compare-warm-reads-across-builds) at the same network rate and check for first-use verification after a restart.
+
+**CPU idle states.** On an i4i.32xlarge, limiting CPU wake-up time to 10 µs on both hosts reduced p99 for 16 concurrent 4 KiB readers from 0.437 to 0.283 ms. With concurrent large transfers, p99 rose from 1.983 to 2.447 ms. [The same tests on bare metal](BENCHMARKS.md#bare-metal-and-a-vm-with-the-same-network-rating) gave different results. Measure a representative mix before tuning the hosts.
 
 **Gateway CPU.** A sidecar gateway shares its host with the application. At 6 million reads a second, the client hosts were 80% busy.
 

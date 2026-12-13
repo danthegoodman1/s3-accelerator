@@ -1,6 +1,7 @@
 # Time to first byte for the smoke dataset. Fill it twice first with
-# smoke.toml's fill steps. Before each timed pass, read every large and
-# small object once to finish any first-hit verification after a restart.
+# smoke.toml's fill steps. Read the large keys twice at low concurrency.
+# A busy fill can run out of budget, and a restart clears the doorkeeper.
+# Replay the small keys too, so first-use checks finish before timing.
 # Check for zero S3 reads, verifications and NVMe reads during timed hits.
 # Retain the exact smoke dataset and seed across both builds.
 [dataset]
@@ -27,12 +28,14 @@ footer = "1MiB"
 [[steps]]
 name = "warm-large"
 target = "cache"
-requests = 64
-connections = 16
+requests = 128
+connections = 4
 verify = "full"
 [[steps.reads]]
 set = "large"
 keys = "sequential"
+passes = 2
+window = 16
 
 [[steps]]
 name = "warm-small"
