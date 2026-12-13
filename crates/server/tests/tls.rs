@@ -491,6 +491,8 @@ async fn evidence(kernel: bool, clients_tls: bool, peers_tls: bool, size: usize)
                     "{key}"
                 );
             }
+            common::wait_recorded(&dir.join("disk-0/slots"), keys.len() * size.div_ceil(65536))
+                .await;
             let hits_from = now();
             for (key, body) in keys.iter().zip(&bodies) {
                 let path = format!("/bucket/{key}");
@@ -534,7 +536,9 @@ async fn evidence(kernel: bool, clients_tls: bool, peers_tls: bool, size: usize)
             let during_hits = |calls: &[Call]| -> Vec<Call> {
                 calls
                     .iter()
-                    .filter(|call| call.end >= hits_from && call.end <= hits_until)
+                    // A cold send can return after the client saw its
+                    // bytes. Match the call's entry as in read_trace.
+                    .filter(|call| call.start >= hits_from && call.start <= hits_until)
                     .cloned()
                     .collect()
             };

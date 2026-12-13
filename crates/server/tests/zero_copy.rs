@@ -19,6 +19,29 @@ const OBJECT_SIZE: usize = 3 * 65536;
 const HEADER_SIZE: u64 = 4096;
 const MIN_SLOT: u64 = 4096;
 
+/// Returning a cold write after the client received the last bytes must
+/// not charge it to hits. Likewise, count a sendfile that returns late.
+#[test]
+fn hit_windows_count_sends_by_entry_time() {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("resumed.trace");
+    std::fs::write(
+        &path,
+        concat!(
+            "81 1.999 sendto(7, \"data\", 53, 0, NULL, 0 <unfinished ...>\n",
+            "81 2.001 <... sendto resumed>) = 53\n",
+            "81 2.999 sendfile(7, 3, [0], 8192 <unfinished ...>\n",
+            "81 3.001 <... sendfile resumed>) = 8192\n",
+        ),
+    )
+    .unwrap();
+    let calls = read_trace(&path, 2.0, 3.0);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "sendfile");
+    assert_eq!(calls[0].result, 8192);
+}
+
 /// Reads each object twice through a node and a gateway, each a separate
 /// traced process. The second reads are hits: their bytes must leave the
 /// node through `sendfile` from the slab file, and no call of the node's
@@ -50,6 +73,7 @@ async fn hits_leave_by_sendfile_and_splice() {
             for (key, body) in keys.iter().zip(&bodies) {
                 assert!(cluster.get(key).await == (200, body.clone()), "{key}");
             }
+            common::wait_recorded(&dir.join("disk-0/slots"), keys.len()*3).await;
             let hits_from = now();
             for (key, body) in keys.iter().zip(&bodies) {
                 assert!(cluster.get(key).await == (200, body.clone()), "{key}");
