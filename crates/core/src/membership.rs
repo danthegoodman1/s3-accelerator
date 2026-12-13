@@ -104,7 +104,6 @@ const REJOIN_PERIODS: u64 = 10;
 
 pub struct Membership {
     foca: Swim,
-    me: Peer,
     config: Config,
     now: Time,
     /// Members foca reports up, by ID.
@@ -149,7 +148,6 @@ impl Membership {
             .collect();
         let mut membership = Membership {
             foca,
-            me,
             config,
             now,
             up: BTreeMap::new(),
@@ -170,7 +168,7 @@ impl Membership {
     }
 
     pub fn me(&self) -> &Peer {
-        &self.me
+        self.foca.identity()
     }
 
     /// Members declared down within the down grace period, in order.
@@ -188,7 +186,7 @@ impl Membership {
             .values()
             .map(|(peer, _)| peer)
             .chain(self.up.values())
-            .chain([&self.me])
+            .chain([self.me()])
             .map(|peer| {
                 (
                     NodeId(peer.id),
@@ -219,7 +217,8 @@ impl Membership {
     fn announce(&mut self, seeds: &[NodeId]) {
         self.next_rejoin = Time(self.now.0 + REJOIN_PERIODS * self.config.probe_period);
         let mut runtime = Collected::default();
-        for seed in seeds.iter().filter(|seed| seed.0 != self.me.id) {
+        let me = self.me().id;
+        for seed in seeds.iter().filter(|seed| seed.0 != me) {
             // An announcement reaches whichever run of the node is up.
             let dst = Peer {
                 id: seed.0,
@@ -239,12 +238,12 @@ impl Membership {
         self.now = self.now.max(now);
         // foca renews the identity when the cluster declared this node
         // down, so its identity is the current one.
-        self.me = Peer {
+        let leaving = Peer {
             leaving: true,
             ..self.foca.identity().clone()
         };
         let mut runtime = Collected::default();
-        let _ = self.foca.change_identity(self.me.clone(), &mut runtime);
+        let _ = self.foca.change_identity(leaving, &mut runtime);
         self.apply(runtime);
     }
 
@@ -275,7 +274,7 @@ impl Membership {
     /// and seeds not heard from hear from this node again.
     pub fn on_tick(&mut self, now: Time) {
         self.now = self.now.max(now);
-        if self.now >= self.next_rejoin && !self.me.leaving {
+        if self.now >= self.next_rejoin && !self.me().leaving {
             let silent: Vec<NodeId> = self
                 .seeds
                 .iter()
@@ -289,7 +288,16 @@ impl Membership {
 
     /// Carries out what foca asked for, and updates the ring from its
     /// notifications.
-    fn apply(&mut self, runtime: Collected) {
+    fn apply(&mut self, mut runtime: Collected) {
+        if runtime.rejoined {
+            // A final TurnUndead in a packet can renew our identity after
+            // foca reconciled the active set. Renewal invalidates all old
+            // timers. Reconcile once more to restart probes even if the
+            // last peer never sends another packet.
+            self.foca
+                .apply_many(std::iter::empty(), false, &mut runtime)
+                .expect("reconciling without updates cannot fail");
+        }
         for (to, packet) in runtime.sends {
             self.actions.push(Action::Send {
                 to: NodeId(to.id),
@@ -321,8 +329,13 @@ impl Membership {
                     }
                 }
                 Note::Renamed(peer) => {
-                    self.down.remove(&peer.id);
-                    self.up.insert(peer.id, peer);
+                    // Renames can also replace one down identity with
+                    // another. Only MemberUp restores liveness.
+                    if let Some(up) = self.up.get_mut(&peer.id) {
+                        *up = peer;
+                    } else if let Some((down, _)) = self.down.get_mut(&peer.id) {
+                        *down = peer;
+                    }
                 }
             }
         }
@@ -355,7 +368,7 @@ impl Membership {
             .values()
             .map(|(peer, _)| peer)
             .chain(self.up.values())
-            .chain([&self.me]);
+            .chain([self.me()]);
         ring_of(peers)
     }
 }
@@ -417,6 +430,7 @@ struct Collected {
     sends: Vec<(Peer, Vec<u8>)>,
     timers: Vec<(Timer<Peer>, Duration)>,
     notes: Vec<Note>,
+    rejoined: bool,
 }
 
 enum Note {
@@ -431,6 +445,7 @@ impl Runtime<Peer> for Collected {
         match notification {
             Notification::MemberUp(peer) => self.notes.push(Note::Up(peer.clone())),
             Notification::MemberDown(peer) => self.notes.push(Note::Down(peer.clone())),
+            Notification::Rejoin(_) => self.rejoined = true,
             Notification::Rename(_, peer) => self.notes.push(Note::Renamed(peer.clone())),
             _ => {}
         }
@@ -539,6 +554,31 @@ mod tests {
                 run: 2
             }
         );
+    }
+
+    #[test]
+    fn a_newer_down_identity_keeps_the_original_grace_deadline() {
+        let mut node = Membership::new(Time(0), peer(1), &[], config(), 1);
+        let old = peer(2);
+        let update = |node: &mut Membership, member| {
+            let mut runtime = Collected::default();
+            node.foca
+                .apply_many([member].into_iter(), false, &mut runtime)
+                .unwrap();
+            node.apply(runtime);
+        };
+        update(&mut node, foca::Member::alive(old.clone()));
+        update(&mut node, foca::Member::down(old));
+        node.on_tick(Time(900));
+        update(&mut node, foca::Member::down(Peer { run: 1, ..peer(2) }));
+        assert_eq!(node.down(), [NodeId(2)]);
+        assert_eq!(node.routes()[&NodeId(2)].run, 1);
+        node.on_tick(Time(1000));
+        assert!(!node.routes().contains_key(&NodeId(2)));
+        update(&mut node, foca::Member::down(Peer { run: 2, ..peer(2) }));
+        assert!(!node.routes().contains_key(&NodeId(2)));
+        update(&mut node, foca::Member::alive(Peer { run: 3, ..peer(2) }));
+        assert_eq!(node.routes()[&NodeId(2)].run, 3);
     }
 
     /// Nodes wired together with a 5 ms network; `cut` nodes hear nothing
@@ -732,6 +772,11 @@ mod tests {
             "node 3 never rejoined"
         );
         assert_eq!(cluster.members(1), [1, 2, 3]);
+        let renewed = &cluster.nodes[&3];
+        assert_eq!(
+            renewed.routes()[&NodeId(3)].run,
+            renewed.foca.identity().run
+        );
         let now = Time(cluster.now);
         cluster.nodes.get_mut(&3).unwrap().start_leaving(now);
         cluster.collect(3);

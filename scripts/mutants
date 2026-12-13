@@ -223,6 +223,18 @@ MUTANTS = [
                 "let skip_doorkeeper = leased || prefetch;")],
     ),
     (
+        "a rejoining node waits for a packet to restart its probes",
+        [(MEMBERSHIP, "if runtime.rejoined {", "if false && runtime.rejoined {")],
+    ),
+    (
+        "renaming a down member brings it back to life",
+        [(MEMBERSHIP, "*down = peer;", "let _ = down; self.down.remove(&peer.id); self.up.insert(peer.id, peer);")],
+    ),
+    (
+        "a renewed node advertises its prior run",
+        [(MEMBERSHIP, "run: peer.run,", "run: if peer.id == self.me().id { 0 } else { peer.run },")],
+    ),
+    (
         "nodes never announce again to silent seeds",
         [(MEMBERSHIP, "self.announce(&silent);", "let _ = silent;")],
     ),
