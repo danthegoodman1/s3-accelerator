@@ -623,11 +623,13 @@ enum Message {
     /// A purge a coordinator passes to a node, and the node's confirmation
     /// once the purge is durable.
     PurgeNotice {
+        generation: u64,
         from: usize,
         run: u64,
         key: ObjectKey,
     },
     PurgeConfirmed {
+        generation: u64,
         run: u64,
         key: ObjectKey,
         from: usize,
@@ -1333,6 +1335,17 @@ impl Simulator {
     fn purged(&mut self, node: usize, key: &ObjectKey) -> Result<(), Failure> {
         let unsynced = self.disks[node].unsynced();
         self.disks[node].keep_appended(unsynced);
+        if self.disks[node]
+            .metadata
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .is_some_and(|(_, meta)| meta.is_some())
+        {
+            return Err(self.failure(format!(
+                "node {node} still records metadata after purging {key:?}"
+            )));
+        }
         let recorded = self.recorded_blocks_of(node, key);
         if recorded > 0 {
             return Err(self.failure(format!(
@@ -2759,17 +2772,38 @@ impl Simulator {
                 self.node(node).on_lease_report(now, placement, reads);
                 self.drain_node(node)
             }
-            (Address::Node(to), Message::PurgeNotice { from, run, key }) => {
+            (
+                Address::Node(to),
+                Message::PurgeNotice {
+                    from,
+                    run,
+                    key,
+                    generation,
+                },
+            ) => {
                 self.node(to).on_purge(now, &key, true);
                 self.drain_node(to)?;
                 self.purged(to, &key)?;
-                let confirmed = Message::PurgeConfirmed { run, key, from: to };
+                let confirmed = Message::PurgeConfirmed {
+                    run,
+                    key,
+                    from: to,
+                    generation,
+                };
                 self.send(Address::Node(to), Address::Node(from), confirmed);
                 Ok(())
             }
-            (Address::Node(node), Message::PurgeConfirmed { key, from, .. }) => {
+            (
+                Address::Node(node),
+                Message::PurgeConfirmed {
+                    key,
+                    from,
+                    generation,
+                    ..
+                },
+            ) => {
                 self.node(node)
-                    .on_purge_confirmed(now, &key, NodeId(from as u64));
+                    .on_purge_confirmed(now, &key, NodeId(from as u64), generation);
                 self.drain_node(node)
             }
             (Address::Node(node), Message::QueueEvent { message, key, etag }) => {
@@ -3510,13 +3544,21 @@ impl Simulator {
                 node::Action::Record { location, record } => {
                     self.disks[node].record(location, record);
                 }
+                node::Action::Retire { location, record } => {
+                    self.disks[node].retire(location, record.len)
+                }
                 node::Action::Clear { location } => self.disks[node].clear(location),
                 node::Action::Erase { location, len } => self.disks[node].erase(location, len),
                 node::Action::SavePurge { key, nodes } => {
                     self.disks[node].purges.push((key, nodes))
                 }
-                node::Action::PassPurge { node: to, key } => {
+                node::Action::PassPurge {
+                    node: to,
+                    key,
+                    generation,
+                } => {
                     let message = Message::PurgeNotice {
+                        generation,
                         from: node,
                         run,
                         key,

@@ -299,6 +299,12 @@ pub enum Action {
         version: VersionId,
         parts: Vec<(Location, u64, u64)>,
     },
+    /// Replace a slot record with a durable erase obligation. A reader
+    /// may still hold its bytes until the matching Erase.
+    Retire {
+        location: Location,
+        record: SlotRecord,
+    },
     /// Erase the `len` bytes of the slot at `location`, whose block a
     /// purge dropped.
     Erase { location: Location, len: u64 },
@@ -307,7 +313,11 @@ pub enum Action {
     SavePurge { key: ObjectKey, nodes: Vec<NodeId> },
     /// Tell `node` to purge `key`, with `on_purge` and `passed_on` set, and
     /// call `on_purge_confirmed` once it confirms.
-    PassPurge { node: NodeId, key: ObjectKey },
+    PassPurge {
+        node: NodeId,
+        key: ObjectKey,
+        generation: u64,
+    },
 }
 
 /// S3's event that `key` changed to `etag`, as a node passes it to the
@@ -439,6 +449,13 @@ pub struct StoredBlock {
     pub len: u64,
 }
 
+struct PendingPurge {
+    nodes: BTreeSet<NodeId>,
+    again: Time,
+    // Local to the coordinator run. Replies belong to the issuing task.
+    generation: u64,
+}
+
 pub struct Node {
     id: NodeId,
     /// The latest time an input carried.
@@ -472,7 +489,8 @@ pub struct Node {
     spots: BTreeMap<VersionId, Vec<BlockKey>>,
     /// Purges this node coordinates: the nodes yet to confirm each, and
     /// when to tell them again.
-    purges: BTreeMap<ObjectKey, (BTreeSet<NodeId>, Time)>,
+    purges: BTreeMap<ObjectKey, PendingPurge>,
+    next_purge: u64,
     config: Config,
     objects: BTreeMap<ObjectKey, Object>,
     /// Known objects by when they were last used, oldest first.
@@ -703,6 +721,7 @@ impl Node {
             inspected: BTreeSet::new(),
             spots: BTreeMap::new(),
             purges: BTreeMap::new(),
+            next_purge: 1,
             store: Store::new(config.store),
             doorkeeper: Doorkeeper::new(config.doorkeeper_window),
             config,
@@ -750,9 +769,14 @@ impl Node {
         for (key, nodes) in purges {
             match nodes.is_empty() {
                 true => node.purges.remove(&key),
-                false => node
-                    .purges
-                    .insert(key, (nodes.into_iter().collect(), Time::default())),
+                false => node.purges.insert(
+                    key,
+                    PendingPurge {
+                        nodes: nodes.into_iter().collect(),
+                        again: Time::default(),
+                        generation: 0,
+                    },
+                ),
             };
         }
         for (key, meta) in metadata {
@@ -826,7 +850,9 @@ impl Node {
     pub fn stored_blocks(&self) -> impl Iterator<Item = StoredBlock> {
         self.store
             .blocks()
-            .filter(|(_, entry)| entry.state == BlockState::Ready && entry.verify.is_none())
+            .filter(|(_, entry)| {
+                !entry.purged() && entry.state == BlockState::Ready && entry.verify.is_none()
+            })
             .map(|(block, entry)| StoredBlock {
                 version: block.version,
                 index: block.index,
@@ -840,7 +866,7 @@ impl Node {
     pub fn stored_block_at(&self, location: Location) -> Option<StoredBlock> {
         let block = self.store.block_at(location)?;
         let entry = self.store.get(&block)?;
-        if entry.state != BlockState::Ready || entry.verify.is_some() {
+        if entry.purged() || entry.state != BlockState::Ready || entry.verify.is_some() {
             return None;
         }
         Some(StoredBlock {
@@ -964,9 +990,10 @@ impl Node {
             let block = BlockKey { version, index };
             match self.store.get(&block) {
                 Some(entry)
-                    if (entry.state == BlockState::Ready && entry.verify.is_none())
-                        || (self.readable.contains(&entry.location)
-                            && !self.unwritten.contains(&block)) =>
+                    if !entry.purged()
+                        && ((entry.state == BlockState::Ready && entry.verify.is_none())
+                            || (self.readable.contains(&entry.location)
+                                && !self.unwritten.contains(&block))) =>
                 {
                     blocks.push((block, entry.location, layout.block_span(range.size, index)));
                 }
@@ -1348,6 +1375,28 @@ impl Node {
     pub fn on_purge(&mut self, now: Time, key: &ObjectKey, passed_on: bool) {
         self.now = self.now.max(now);
         self.stats.purges += 1;
+        // An upload awaiting validation must not repopulate a purged key.
+        let checks: Vec<_> = self
+            .origins
+            .iter()
+            .filter_map(|(&id, request)| {
+                let Purpose::WarmCheck { kept } = request.purpose else {
+                    return None;
+                };
+                let Purpose::Kept { key: uploaded, .. } = &self.origins[&kept].purpose else {
+                    return None;
+                };
+                (uploaded == key).then_some(id)
+            })
+            .collect();
+        for origin in checks {
+            self.actions.push(Action::Cancel { origin });
+            self.origins
+                .get_mut(&origin)
+                .expect("pending check")
+                .cancelled = true;
+            self.on_origin_failed(now, origin);
+        }
         self.invalidate(now, key);
         let versions: Vec<VersionId> = self
             .versions
@@ -1355,16 +1404,32 @@ impl Node {
             .map(|(&version, _)| version)
             .collect();
         for version in versions {
+            // Existing readers keep their origin handles. Later readers
+            // cannot join those bodies, even for the same ETag.
+            let first = BlockKey { version, index: 0 };
+            let last = BlockKey {
+                version,
+                index: u64::MAX,
+            };
+            let pending: Vec<_> = self
+                .in_flight
+                .range(first..=last)
+                .map(|(&block, _)| block)
+                .collect();
+            for block in pending {
+                self.in_flight.remove(&block);
+            }
             for block in self.store.blocks_of(version) {
                 let Some(entry) = self.store.get(&block) else {
                     continue;
                 };
-                // The record goes now, so the purge is durable once the
-                // table is, even for a block that is still being read.
-                if entry.state == BlockState::Ready {
-                    let location = entry.location;
-                    self.actions.push(Action::Clear { location });
+                if entry.purged() {
+                    continue;
                 }
+                self.actions.push(Action::Retire {
+                    location: entry.location,
+                    record: self.slot_record(block),
+                });
                 self.store.purge(block);
                 self.drop_purged(block);
             }
@@ -1373,7 +1438,7 @@ impl Node {
             return;
         }
         let previous = self.previous.iter().flat_map(|(ring, _)| ring.members());
-        let nodes: BTreeSet<NodeId> = self
+        let mut nodes: BTreeSet<NodeId> = self
             .ring
             .members()
             .iter()
@@ -1384,23 +1449,42 @@ impl Node {
         if nodes.is_empty() {
             return;
         }
-        let saved = nodes.iter().copied().collect();
+        // Nodes outside both rings still owe their previous purge.
+        if let Some(old) = self.purges.remove(key) {
+            nodes.extend(old.nodes);
+        }
         self.actions.push(Action::SavePurge {
             key: key.clone(),
-            nodes: saved,
+            nodes: nodes.iter().copied().collect(),
         });
-        self.pass_purge(key, &nodes);
         let again = Time(now.0 + self.purge_retry());
-        self.purges.insert(key.clone(), (nodes, again));
+        let generation = self.next_purge;
+        self.next_purge += 1;
+        self.purges.insert(
+            key.clone(),
+            PendingPurge {
+                nodes,
+                again,
+                generation,
+            },
+        );
+        self.pass_purge(key);
     }
 
     /// `node` confirmed it purged `key`, durably.
-    pub fn on_purge_confirmed(&mut self, now: Time, key: &ObjectKey, node: NodeId) {
+    pub fn on_purge_confirmed(
+        &mut self,
+        now: Time,
+        key: &ObjectKey,
+        node: NodeId,
+        generation: u64,
+    ) {
         self.now = self.now.max(now);
-        let Some((nodes, _)) = self.purges.get_mut(key) else {
+        let Some(pending) = self.purges.get_mut(key) else {
             return;
         };
-        if !nodes.remove(&node) {
+        let nodes = &mut pending.nodes;
+        if generation != pending.generation || !nodes.remove(&node) {
             return;
         }
         let saved = nodes.iter().copied().collect();
@@ -1417,7 +1501,7 @@ impl Node {
     pub fn pending_purges(&self) -> Vec<(ObjectKey, Vec<NodeId>)> {
         self.purges
             .iter()
-            .map(|(key, (nodes, _))| (key.clone(), nodes.iter().copied().collect()))
+            .map(|(key, pending)| (key.clone(), pending.nodes.iter().copied().collect()))
             .collect()
     }
 
@@ -1425,23 +1509,16 @@ impl Node {
     /// have yet to confirm, every few peer timeouts. A node out of every
     /// ring waits until it is back, with the blocks it kept.
     fn tick_purges(&mut self, now: Time) {
-        let due: Vec<(ObjectKey, BTreeSet<NodeId>)> = self
+        let due: Vec<_> = self
             .purges
             .iter()
-            .filter(|(_, (_, again))| *again <= now)
-            .map(|(key, (nodes, _))| {
-                let nodes = nodes
-                    .iter()
-                    .copied()
-                    .filter(|&node| self.in_rings(node))
-                    .collect();
-                (key.clone(), nodes)
-            })
+            .filter(|(_, p)| p.again <= now)
+            .map(|(key, _)| key.clone())
             .collect();
         let again = Time(now.0 + self.purge_retry());
-        for (key, nodes) in due {
-            self.purges.get_mut(&key).expect("due purge").1 = again;
-            self.pass_purge(&key, &nodes);
+        for key in due {
+            self.purges.get_mut(&key).expect("due purge").again = again;
+            self.pass_purge(&key);
         }
     }
 
@@ -1455,10 +1532,16 @@ impl Node {
             .any(|member| member.id == node)
     }
 
-    fn pass_purge(&mut self, key: &ObjectKey, nodes: &BTreeSet<NodeId>) {
-        for &node in nodes {
-            let key = key.clone();
-            self.actions.push(Action::PassPurge { node, key });
+    fn pass_purge(&mut self, key: &ObjectKey) {
+        let pending = &self.purges[key];
+        for &node in &pending.nodes {
+            if self.in_rings(node) {
+                self.actions.push(Action::PassPurge {
+                    node,
+                    key: key.clone(),
+                    generation: pending.generation,
+                });
+            }
         }
     }
 
@@ -1476,11 +1559,20 @@ impl Node {
         if !entry.purged() || entry.state != BlockState::Ready || entry.pinned() {
             return;
         }
-        let (location, len) = (entry.location, self.config.store.slot_size(entry.len));
-        self.store.remove(block);
-        self.stats.purged_blocks += 1;
-        self.actions.push(Action::Erase { location, len });
+        self.remove_slot(block);
         self.unref(block.version);
+    }
+
+    fn remove_slot(&mut self, block: BlockKey) {
+        let entry = self.store.get(&block).expect("removed slot exists");
+        if entry.purged() {
+            self.stats.purged_blocks += 1;
+            self.actions.push(Action::Erase {
+                location: entry.location,
+                len: self.config.store.slot_size(entry.len),
+            });
+        }
+        self.store.remove(block);
     }
 
     /// Unpins a block, and frees it if a purge waited for it.
@@ -1488,7 +1580,7 @@ impl Node {
         self.store.unpin(block);
         let pinned = self.store.get(&block).is_some_and(|entry| entry.pinned());
         if !pinned && self.unwritten.remove(&block) {
-            self.store.remove(block);
+            self.remove_slot(block);
             self.unref(block.version);
             return;
         }
@@ -1874,7 +1966,6 @@ impl Node {
         }
         if self.in_flight.get(&block) == Some(&origin) {
             self.in_flight.remove(&block);
-            self.unref(block.version);
         }
         self.stop_reading(origin);
         for waiter in self.awaiting_writes.remove(&location).unwrap_or_default() {
@@ -1916,7 +2007,7 @@ impl Node {
             let Some(entry) = self.store.get(&block) else {
                 return;
             };
-            if entry.state != BlockState::Ready || entry.verify.is_some() {
+            if entry.purged() || entry.state != BlockState::Ready || entry.verify.is_some() {
                 return;
             }
             let span = layout.block_span(size, index);
@@ -2006,7 +2097,8 @@ impl Node {
             .iter()
             .take_while(|&&index| {
                 let block = BlockKey { version, index };
-                (self.store.get(&block).is_none() || self.unwritten.contains(&block))
+                (self.store.get(&block).is_none_or(|entry| entry.purged())
+                    || self.unwritten.contains(&block))
                     && !self.in_flight.contains_key(&block)
                     && layout.placement(key, size, index).hash() == placement
             })
@@ -2041,7 +2133,7 @@ impl Node {
                 self.unwritten.insert(block);
             }
             false => {
-                self.store.remove(block);
+                self.remove_slot(block);
                 self.unref(block.version);
             }
         }
@@ -2050,7 +2142,6 @@ impl Node {
         // Later reads fill the block again instead of reading this body.
         if self.in_flight.get(&block) == Some(&origin) {
             self.in_flight.remove(&block);
-            self.unref(block.version);
         }
         self.stop_reading(origin);
         let now = self.now;
@@ -2089,10 +2180,12 @@ impl Node {
             .collect();
         // A purged block goes as its last reader lets go, which may be one
         // of the plans just abandoned.
-        if self.store.get(&block).is_some() {
-            self.store.remove(block);
+        if let Some(entry) = self.store.get(&block) {
+            if !entry.purged() {
+                self.actions.push(Action::Clear { location });
+            }
+            self.remove_slot(block);
             self.stats.corrupt_dropped += 1;
-            self.actions.push(Action::Clear { location });
             self.unref(block.version);
         }
         for waiter in waiters {
@@ -2679,6 +2772,7 @@ impl Node {
             let stored = self
                 .store
                 .get(&block)
+                .filter(|entry| !entry.purged())
                 .map(|entry| (entry.location, entry.state, entry.verify.is_some()));
             let in_flight = self.in_flight.get(&block).copied();
             // A stored block is read from its slot once it is ready, or,
@@ -2870,7 +2964,7 @@ impl Node {
         }
         for (block, _) in stored {
             let len = self.store.get(&block).expect("stored block reserved").len;
-            self.store.remove(block);
+            self.remove_slot(block);
             self.stats.unfilled_blocks += 1;
             self.filling_bytes -= len;
             self.unref(block.version);
@@ -2887,8 +2981,8 @@ impl Node {
         for block in blocks {
             if self.in_flight.get(&block) == Some(&origin) {
                 self.in_flight.remove(&block);
-                self.unref(block.version);
             }
+            self.unref(block.version);
         }
         if changed {
             self.changed(&key);
@@ -2941,7 +3035,7 @@ impl Node {
                         kept.push((block, location));
                     } else {
                         let len = self.store.get(&block).expect("stored block reserved").len;
-                        self.store.remove(block);
+                        self.remove_slot(block);
                         self.stats.unfilled_blocks += 1;
                         self.filling_bytes -= len;
                         self.unref(block.version);
@@ -3276,8 +3370,8 @@ impl Node {
         for block in request.blocks {
             if self.in_flight.get(&block) == Some(&origin) {
                 self.in_flight.remove(&block);
-                self.unref(block.version);
             }
+            self.unref(block.version);
         }
         if !request.cancelled {
             self.actions.push(Action::Release { origin });
@@ -3286,6 +3380,8 @@ impl Node {
 
     fn track_in_flight(&mut self, block: BlockKey, origin: OriginRequestId) {
         self.in_flight.insert(block, origin);
+        // The request owns the reference until it drops its block list.
+        // A purge can detach the lookup before the response arrives.
         self.refer(block.version);
         let request = self.origins.get_mut(&origin).expect("tracked body exists");
         request.blocks.push(block);
@@ -3309,7 +3405,10 @@ impl Node {
         let owns = self.ring.owner(placement) == Some(self.id) || self.leased(placement);
         // A block whose failed write reads still hold keeps its entry until
         // they let go, so this fetch serves without storing it.
-        if !owns || self.unwritten.contains(&block) {
+        if !owns
+            || self.unwritten.contains(&block)
+            || self.store.get(&block).is_some_and(|entry| entry.purged())
+        {
             return None;
         }
         let hash = block_hash(block.version, layout.block_size(), block.index);
@@ -3834,6 +3933,94 @@ mod tests {
         assert!(!asks(10));
     }
 
+    #[test]
+    fn an_old_confirmation_cannot_finish_a_new_purge() {
+        let members = [0, 1].map(|id| Member {
+            id: NodeId(id),
+            weight: NonZeroU32::MIN,
+        });
+        let mut node = Node::new(NodeId(0), Ring::new(1, members.into()), config(4));
+        for time in [1, 2] {
+            node.on_purge(Time(time), &key("k"), false);
+            assert!(
+                node.drain().iter().any(
+                    |a| matches!(a, Action::PassPurge { generation, .. } if *generation == time)
+                )
+            );
+        }
+        node.on_purge_confirmed(Time(3), &key("k"), NodeId(1), 1);
+        assert_eq!(node.pending_purges(), [(key("k"), vec![NodeId(1)])]);
+        node.on_purge_confirmed(Time(4), &key("k"), NodeId(1), 2);
+        assert!(node.pending_purges().is_empty());
+    }
+
+    #[test]
+    fn a_retired_slot_cannot_gain_another_reader() {
+        let ring = Ring::new(
+            1,
+            vec![Member {
+                id: NodeId(0),
+                weight: NonZeroU32::MIN,
+            }],
+        );
+        let location = Location {
+            extent: 0,
+            offset: 0,
+        };
+        let range = RangeRead {
+            key: key("k"),
+            etag: meta("v").etag,
+            size: 64,
+            first: 0,
+            last: 63,
+        };
+        let record = SlotRecord {
+            version: VersionId::of(&range.key, &range.etag),
+            index: 0,
+            len: 64,
+            placement: Placement::Home(&range.key).hash(),
+        };
+        let mut node = Node::recover(
+            NodeId(0),
+            ring,
+            config(4),
+            [Recovered {
+                location,
+                record,
+                checksum: 0,
+                trusted: true,
+            }],
+            [],
+            [],
+        );
+        node.on_request(Time(1), GatewayRequestId(1), Read::Range(range.clone()));
+        node.drain();
+        node.on_purge(Time(2), &range.key, true);
+        assert!(
+            node.drain()
+                .iter()
+                .any(|a| matches!(a, Action::Retire { .. }))
+        );
+        node.on_request(Time(3), GatewayRequestId(2), Read::Stored(range.clone()));
+        assert!(
+            node.drain()
+                .iter()
+                .any(|a| matches!(a, Action::Respond { head, .. } if head.status == 404))
+        );
+        node.on_request(Time(3), GatewayRequestId(3), Read::Range(range));
+        assert!(
+            node.drain()
+                .iter()
+                .any(|a| matches!(a, Action::Fetch { .. }))
+        );
+        node.on_sent(GatewayRequestId(1));
+        assert!(
+            node.drain()
+                .iter()
+                .any(|a| matches!(a, Action::Erase { .. }))
+        );
+    }
+
     /// A coordinator tells the nodes of its rings of a purge again until
     /// each confirms, and waits for a node out of every ring to come back
     /// rather than tell it in vain.
@@ -3861,7 +4048,7 @@ mod tests {
         let mut node = Node::new(NodeId(0), ring(&[0, 1, 2]), config(4));
         node.on_purge(Time(1), &key("k"), false);
         assert_eq!(told(&mut node), [1, 2]);
-        node.on_purge_confirmed(Time(2), &key("k"), NodeId(1));
+        node.on_purge_confirmed(Time(2), &key("k"), NodeId(1), 1);
         node.on_tick(Time(500));
         assert_eq!(told(&mut node), [2]);
         // Node 2 leaves, and once the fallback window ends, no ring holds

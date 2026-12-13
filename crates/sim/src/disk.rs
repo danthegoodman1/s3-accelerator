@@ -30,6 +30,7 @@ pub struct Disk {
     /// The purge log: each purge the node coordinates, and the nodes it
     /// waits on. A node syncs each record before it acts on it.
     pub purges: Vec<(ObjectKey, Vec<NodeId>)>,
+    retired: BTreeMap<Location, u64>,
 }
 
 const FILLER: u8 = 0xa5;
@@ -48,6 +49,7 @@ impl Disk {
             metadata: Vec::new(),
             unsynced: Vec::new(),
             purges: Vec::new(),
+            retired: BTreeMap::new(),
         }
     }
 
@@ -131,6 +133,9 @@ impl Disk {
     pub fn start(&mut self) -> Vec<Recovered> {
         let trusted_from = self.trusted_from.take();
         self.started_from = trusted_from;
+        for (location, len) in std::mem::take(&mut self.retired) {
+            self.erase(location, len);
+        }
         self.run += 1;
         self.records
             .iter()
@@ -143,8 +148,14 @@ impl Disk {
             .collect()
     }
 
+    pub fn retire(&mut self, location: Location, len: u64) {
+        self.clear(location);
+        self.retired.insert(location, len);
+    }
+
     /// Overwrites `len` bytes of a slot with filler, as a purge does.
     pub fn erase(&mut self, location: Location, len: u64) {
+        self.retired.remove(&location);
         let start = location.offset as usize;
         self.extents[location.extent as usize][start..start + len as usize].fill(FILLER);
     }

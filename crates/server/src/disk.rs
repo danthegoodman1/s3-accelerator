@@ -68,6 +68,9 @@ pub struct Disk {
     /// The purge log: each purge the node coordinates, and the nodes it
     /// still waits on.
     purges: Mutex<File>,
+    /// Holes awaiting a slab sync. Keep their retirement records until
+    /// the bytes are durably gone, even if the last reader left early.
+    erased: Mutex<Vec<Location>>,
     config: StoreConfig,
     run: u64,
     /// The clean mark this run started from.
@@ -163,6 +166,13 @@ pub enum Entry {
     Erase {
         location: Location,
         len: u64,
+    },
+    Retire {
+        location: Location,
+        record: SlotRecord,
+    },
+    Rewrite {
+        entries: Vec<(ObjectKey, Meta)>,
     },
     Append {
         key: ObjectKey,
@@ -286,17 +296,25 @@ impl Disk {
             },
         )?;
         table.sync_data()?;
+        let mut pending = Vec::new();
         let records = records
             .into_iter()
-            .map(|(index, record, checksum, written)| Recovered {
-                location: location(&config, index),
-                record,
-                checksum,
-                trusted: trusted_from.is_some_and(|from| written >= from),
+            .filter_map(|(index, record, checksum, written)| {
+                let location = location(&config, index);
+                if written == 0 {
+                    pending.push((location, config.slot_size(record.len)));
+                    return None;
+                }
+                Some(Recovered {
+                    location,
+                    record,
+                    checksum,
+                    trusted: trusted_from.is_some_and(|from| written >= from),
+                })
             })
             .collect();
         let metadata_entries = read_metadata(&mut metadata)?;
-        let purge_entries = read_purges(&mut purges)?;
+        let purge_entries = read_purges(dir, &mut purges)?;
         // The page cache outlives the process, so any span may still hold
         // a largest block's folio from an earlier run.
         let spans = (slabs_len / config.max_slot) as usize;
@@ -310,6 +328,7 @@ impl Disk {
             table,
             metadata: Mutex::new(metadata),
             purges: Mutex::new(purges),
+            erased: Mutex::default(),
             config,
             run,
             started_from: trusted_from,
@@ -317,6 +336,12 @@ impl Disk {
             clears: Mutex::new(false),
             journal: Journal::default(),
         };
+        // Run zero is reserved for durably retired slots. Finish erasing
+        // them before the allocator can hand the same bytes to a new block.
+        for (location, len) in pending {
+            disk.erase(location, len)?;
+        }
+        disk.flush_erased()?;
         let recovery = Recovery {
             records,
             metadata: metadata_entries,
@@ -335,6 +360,7 @@ impl Disk {
         bytes: &[u8],
         readable: impl FnOnce(),
     ) -> io::Result<Option<Written>> {
+        self.flush_erased()?;
         let offset = self.offset(location);
         let len = bytes.len() as u64;
         let range = offset..offset + len;
@@ -488,6 +514,12 @@ impl Disk {
             Entry::Record { location, record } => {
                 ("recording a slot", self.record(location, record))
             }
+            Entry::Retire { location, record } => (
+                "retiring a slot",
+                self.table
+                    .write_all_at(&encode_record(&record, 0, 0), self.record_offset(location)),
+            ),
+            Entry::Rewrite { entries } => ("rewriting metadata", self.rewrite_metadata(&entries)),
             Entry::Clear { location } => ("clearing a slot", self.clear(location)),
             Entry::Erase { location, len } => ("erasing a slot", self.erase(location, len)),
             Entry::Append { key, meta } => ("saving metadata", self.append(&key, meta.as_ref())),
@@ -550,18 +582,7 @@ impl Disk {
             .flat_map(|(key, meta)| encode_entry(key, Some(meta)))
             .collect();
         let mut file = self.metadata.lock().expect("metadata lock");
-        let path = self.dir.join("metadata.new");
-        let mut new = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        new.write_all(&bytes)?;
-        new.sync_data()?;
-        std::fs::rename(&path, self.dir.join("metadata"))?;
-        File::open(&self.dir)?.sync_all()?;
-        *file = new;
+        *file = replace_file(&self.dir, "metadata", &bytes)?;
         Ok(())
     }
 
@@ -591,7 +612,25 @@ impl Disk {
 
     /// Makes erased slots' holes durable.
     pub fn sync_slabs(&self) -> io::Result<()> {
-        self.slabs.sync_data()
+        let mut erased = self.erased.lock().expect("erase lock");
+        self.finish_erases(&mut erased)
+    }
+
+    fn flush_erased(&self) -> io::Result<()> {
+        let mut erased = self.erased.lock().expect("erase lock");
+        if !erased.is_empty() {
+            self.finish_erases(&mut erased)?;
+        }
+        Ok(())
+    }
+
+    fn finish_erases(&self, erased: &mut Vec<Location>) -> io::Result<()> {
+        self.slabs.sync_data()?;
+        while let Some(&location) = erased.last() {
+            self.clear(location)?;
+            erased.pop();
+        }
+        Ok(())
     }
 
     /// Frees the storage behind a slot a purge dropped, so its bytes are
@@ -608,6 +647,7 @@ impl Disk {
                 error = error
             );
         }
+        self.erased.lock().expect("erase lock").push(location);
         Ok(())
     }
 
@@ -615,7 +655,7 @@ impl Disk {
     /// sound, and so are those it trusted when it started.
     pub fn shut_down(&self) -> io::Result<()> {
         self.applied(self.issued())?;
-        self.slabs.sync_data()?;
+        self.sync_slabs()?;
         self.sync_metadata()?;
         self.sync_purges()?;
         self.table.sync_data()?;
@@ -892,10 +932,26 @@ fn purge_entry(key: &ObjectKey, nodes: &[NodeId]) -> Vec<u8> {
     framed(&payload)
 }
 
+/// Publish a complete replacement or leave the old log intact.
+fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<File> {
+    let path = dir.join(format!("{name}.new"));
+    let mut new = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)?;
+    new.write_all(bytes)?;
+    new.sync_data()?;
+    std::fs::rename(&path, dir.join(name))?;
+    File::open(dir)?.sync_all()?;
+    Ok(new)
+}
+
 /// The purges still waiting on nodes, from the purge log's entries up to
 /// the first torn one, which a crash left. The log is rewritten to hold
 /// just those, so it stays as long as the purges in progress.
-fn read_purges(file: &mut File) -> io::Result<Vec<(ObjectKey, Vec<NodeId>)>> {
+fn read_purges(dir: &Path, file: &mut File) -> io::Result<Vec<(ObjectKey, Vec<NodeId>)>> {
     let mut latest = BTreeMap::new();
     for (key, nodes) in read_purge_entries(file)? {
         latest.insert(key, nodes);
@@ -905,9 +961,7 @@ fn read_purges(file: &mut File) -> io::Result<Vec<(ObjectKey, Vec<NodeId>)>> {
     for (key, nodes) in &latest {
         log.extend(purge_entry(key, nodes));
     }
-    file.set_len(0)?;
-    file.write_all_at(&log, 0)?;
-    file.sync_data()?;
+    *file = replace_file(dir, "purges", &log)?;
     Ok(latest.into_iter().collect())
 }
 
@@ -1152,6 +1206,64 @@ mod tests {
             Some((key(), None))
         );
         assert_eq!(decode_entry(&bytes[first..bytes.len() - 1]), None);
+    }
+
+    #[test]
+    fn a_failed_erase_stays_due_until_recovery() {
+        let dir = dir("failed-erase");
+        let (mut disk, _) = Disk::open(&dir, config()).unwrap();
+        let location = Location {
+            extent: 1,
+            offset: 0,
+        };
+        disk.write(location, &[7; 1000], || {}).unwrap().unwrap();
+        disk.journal(Entry::Retire {
+            location,
+            record: record(),
+        });
+        disk.sync_table().unwrap();
+        let writable = std::mem::replace(&mut disk.slabs, File::open(dir.join("slabs")).unwrap());
+        let id = disk.journal(Entry::Erase {
+            location,
+            len: 4096,
+        });
+        disk.slabs = writable;
+        assert!(disk.applied(id).is_err());
+        assert!(disk.shut_down().is_err());
+        drop(disk);
+        let (disk, recovery) = Disk::open(&dir, config()).unwrap();
+        assert!(recovery.records.is_empty());
+        assert_eq!(disk.read(location, 0, 1000).unwrap(), vec![0; 1000]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restart_finishes_deferred_erases_and_keeps_the_last_purge_log() {
+        let dir = dir("retired");
+        let (disk, _) = Disk::open(&dir, config()).unwrap();
+        let location = Location {
+            extent: 1,
+            offset: 0,
+        };
+        disk.write(location, &[7; 1000], || {}).unwrap().unwrap();
+        disk.record(location, record()).unwrap();
+        disk.journal(Entry::Retire {
+            location,
+            record: record(),
+        });
+        disk.sync_table().unwrap();
+        disk.save_purge(&key(), &[NodeId(1)]).unwrap();
+        disk.sync_purges().unwrap();
+        drop(disk);
+        // Force publication of the compacted log to fail.
+        std::fs::create_dir(dir.join("purges.new")).unwrap();
+        assert!(Disk::open(&dir, config()).is_err());
+        std::fs::remove_dir(dir.join("purges.new")).unwrap();
+        let (disk, recovery) = Disk::open(&dir, config()).unwrap();
+        assert!(recovery.records.is_empty());
+        assert_eq!(disk.read(location, 0, 1000).unwrap(), vec![0; 1000]);
+        assert_eq!(recovery.purges, [(key(), vec![NodeId(1)])]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

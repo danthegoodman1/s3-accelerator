@@ -59,6 +59,18 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("purge confirmations ignore the generation",
+     [(NODE, "generation != pending.generation || !nodes.remove(&node)", "!nodes.remove(&node)")]),
+    ("a new peer pins a retired slot",
+     [(NODE, "if !entry.purged() && ((entry.state", "if ((entry.state")]),
+    ("a local read pins a retired slot",
+     [(NODE, ".filter(|entry| !entry.purged())", "")]),
+    ("recovery skips outstanding erasures",
+     [(DISK, "disk.erase(location, len)?;", "")]),
+    ("log compaction destroys the original before publication",
+     [(DISK, '*file = replace_file(dir, "purges", &log)?;', 'file.set_len(0)?; *file = replace_file(dir, "purges", &log)?;')]),
+    ("the journal loses a purge tombstone",
+     [(NODE_ENGINE, "node::Action::Forget { key } => self.save(&key, None),", "node::Action::Forget { .. } => (),")]),
     ("a changed slab inherits a clean mark",
      [(DISK, "header.trusted_from.filter(|_| intact)", "header.trusted_from")]),
     ("journal failures do not close the barrier",
@@ -790,21 +802,19 @@ MUTANTS = [
     ),
     (
         "a purge an owner missed while down is never told again",
-        [(NODE, "self.pass_purge(&key, &nodes);", "let _ = nodes;")],
+        [(NODE, "self.pass_purge(&key);", "")],
     ),
     (
         "a restarted coordinator forgets its purges",
-        [(NODE, "false => node\n                    .purges\n                    .insert(key, (nodes.into_iter().collect(), Time::default())),",
-          "false => {\n                    let _ = (key, nodes);\n                    None\n                }")],
+        [(NODE, "for (key, nodes) in purges {", "for (key, nodes) in purges.into_iter().take(0) {")],
     ),
     (
         "a purge keeps the records of blocks being read",
-        [(NODE, "if entry.state == BlockState::Ready {\n                    let location = entry.location;\n                    self.actions.push(Action::Clear { location });",
-          "if entry.state == BlockState::Ready && !entry.pinned() {\n                    let location = entry.location;\n                    self.actions.push(Action::Clear { location });")],
+        [(NODE, "if entry.purged() { continue; } self.actions.push(Action::Retire", "if entry.purged() || entry.pinned() { continue; } self.actions.push(Action::Retire")],
     ),
     (
         "a purge tells nodes out of every ring",
-        [(NODE, ".filter(|&node| self.in_rings(node))", ".filter(|&node| node.0 < u64::MAX)")],
+        [(NODE, "if self.in_rings(node) {", "if true {")],
     ),
     (
         "a write shares a sync that began before it ended",
@@ -1099,8 +1109,7 @@ MUTANTS = [
     ),
     (
         "the metadata file is rewritten on the event loop",
-        [(NODE_ENGINE, "self.rewriting_metadata = true;\n                    self.work.rewrite = Some(entries);",
-                       "let _ = self.disk.rewrite_metadata(&entries);")],
+        [(NODE_ENGINE, "self.disk.journal(Entry::Rewrite { entries });", "let _ = self.disk.rewrite_metadata(&entries);")],
     ),
     (
         "a restart skips part of the slot table",
@@ -1138,8 +1147,7 @@ MUTANTS = [
     ),
     (
         "a corrupt block a purge freed is freed again",
-        [(NODE, "if self.store.get(&block).is_some() {\n            self.store.remove(block);\n            self.stats.corrupt_dropped += 1;\n            self.actions.push(Action::Clear { location });\n            self.unref(block.version);\n        }",
-                "self.store.remove(block);\n        self.actions.push(Action::Clear { location });\n        self.unref(block.version);")],
+        [(NODE, "if let Some(entry) = self.store.get(&block) { if !entry.purged() {", "if let Some(entry) = Some(self.store.get(&block).unwrap()) { if !entry.purged() {")],
     ),
     (
         "an event under way skips the home a new ring names",
