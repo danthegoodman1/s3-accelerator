@@ -1845,6 +1845,19 @@ async fn send_body(
                     sent += total;
                     continue;
                 }
+                // Release the head with the first cached bytes before a
+                // worker takes the long send. Keep cold pages and bulk
+                // encryption off the event loop.
+                if !connection.kernel_tls() && total > most {
+                    let (offset, len) = &mut run[0];
+                    let first = (*len).min(8192);
+                    if disk.cached(*offset, first) {
+                        disk.send_cached(connection.stream(), *offset, first)
+                            .await?;
+                        *offset += first;
+                        *len -= first;
+                    }
+                }
                 let socket = connection.stream().as_fd().try_clone_to_owned()?;
                 tokio::task::spawn_blocking(move || {
                     run.into_iter()
