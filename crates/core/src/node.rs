@@ -116,6 +116,8 @@ pub struct Config {
     pub store: StoreConfig,
     /// Reads the doorkeeper remembers.
     pub doorkeeper_window: u64,
+    /// Maximum known body served directly, and first-fetch planning window.
+    pub read_ahead: u64,
     /// Bytes of stored blocks that may be filling at once.
     pub fill_budget: u64,
     /// Objects whose metadata the home keeps; the least recently used goes first.
@@ -527,6 +529,8 @@ pub struct Node {
     /// version and span. Requests queued behind the fetch may read the
     /// body only then, since it streams through.
     arriving: Option<(OriginRequestId, VersionId, u64, u64)>,
+    /// Only live streaming GETs with complete blocks left to consider.
+    streams: BTreeMap<OriginRequestId, Admission>,
     /// Hashes of keys whose blocks the node recovered at startup and whose
     /// metadata it has not fetched since.
     recovered: BTreeSet<u64>,
@@ -597,6 +601,15 @@ struct Version {
     /// Its key and ETag, once a read names it: a version recovered from
     /// the slot table is known only by its hash until then.
     name: Option<(ObjectKey, ETag)>,
+}
+
+struct Admission {
+    key: ObjectKey,
+    etag: ETag,
+    size: u64,
+    first: u64,
+    last: u64,
+    next: u64,
 }
 
 struct OriginRequest {
@@ -747,6 +760,7 @@ impl Node {
             awaiting_writes: BTreeMap::new(),
             unwritten: BTreeSet::new(),
             arriving: None,
+            streams: BTreeMap::new(),
             recovered: BTreeSet::new(),
             verifying: BTreeMap::new(),
             filling_bytes: 0,
@@ -1385,6 +1399,7 @@ impl Node {
     pub fn on_purge(&mut self, now: Time, key: &ObjectKey, passed_on: bool) {
         self.now = self.now.max(now);
         self.stats.purges += 1;
+        self.streams.retain(|_, stream| &stream.key != key);
         // An upload awaiting validation must not repopulate a purged key.
         let checks: Vec<_> = self
             .origins
@@ -1689,8 +1704,8 @@ impl Node {
             Read::Range(range) if range.first <= range.last && range.last < range.size => {
                 let layout = self.config.layout;
                 layout
-                    .blocks_covering(range.first, range.last)
-                    .map(|index| layout.placement(&range.key, range.size, index).hash())
+                    .runs(&range.key, range.size, range.first, range.last)
+                    .map(|(placement, _, _)| placement.hash())
                     .collect()
             }
             _ => BTreeSet::new(),
@@ -2574,7 +2589,15 @@ impl Node {
             && self.origins[&origin].method == Method::Get
             && let Some((first, last)) = body_span(&head, meta.size)
         {
-            self.store_first_fetch(origin, &key, &meta, first, last);
+            let stream = Admission {
+                key: key.clone(),
+                etag: meta.etag.clone(),
+                size: meta.size,
+                first,
+                last,
+                next: first,
+            };
+            self.admit_batch(origin, stream);
             let version = VersionId::of(&key, &meta.etag);
             self.arriving = Some((origin, version, first, last));
             // A read of a format's spot that stored none of its blocks
@@ -2618,38 +2641,64 @@ impl Node {
         }
     }
 
-    /// Stores the whole blocks in a first fetch's body that the admission
-    /// policy accepts.
-    fn store_first_fetch(
-        &mut self,
-        origin: OriginRequestId,
-        key: &ObjectKey,
-        meta: &Meta,
-        first: u64,
-        last: u64,
-    ) {
-        let version = self.version(key, &meta.etag);
-        // Admitting a block may evict another of this version, which must
-        // not take the version with it.
-        self.refer(version);
+    /// Byte offset relative to the body at which the driver should ask for
+    /// the next batch of writes, before consuming a frame covering it.
+    pub fn next_admission(&self, origin: OriginRequestId) -> Option<u64> {
+        self.streams.get(&origin).map(|s| s.next - s.first)
+    }
+
+    /// The driver has reached the next admission boundary. A purge or the
+    /// last reader leaving discards the cursor along with the body.
+    pub fn on_stream_progress(&mut self, origin: OriginRequestId) {
+        if let Some(stream) = self.streams.remove(&origin) {
+            self.admit_batch(origin, stream);
+        }
+    }
+
+    /// Schedule only complete blocks. End batches on block boundaries so
+    /// an unaligned range and a frame straddling a boundary lose no bytes.
+    fn admit_batch(&mut self, origin: OriginRequestId, mut stream: Admission) {
         let layout = self.config.layout;
-        for index in layout.blocks_covering(first, last) {
-            let span = layout.block_span(meta.size, index);
-            let block = BlockKey { version, index };
-            if span.start < first
-                || span.end > last + 1
-                || self.store.get(&block).is_some()
-                || self.in_flight.contains_key(&block)
-            {
+        let blocks = (self.config.read_ahead / layout.block_size()).clamp(1, 64);
+        let limit = (stream.next / layout.block_size() + blocks)
+            .saturating_mul(layout.block_size())
+            .min(stream.last + 1);
+        let version = self.version(&stream.key, &stream.etag);
+        self.refer(version);
+        for (placement, start, last) in
+            layout.runs(&stream.key, stream.size, stream.next, limit - 1)
+        {
+            let placement = placement.hash();
+            if !self.owns(placement) {
                 continue;
             }
-            // The body streams, so later readers wait for the block's write
-            // and read its slot instead of joining the body.
-            if let Some(location) = self.admit(key, meta.size, block, false, true) {
-                self.write(location, origin, span.start - first, span.end - span.start);
+            for index in layout.blocks_covering(start, last) {
+                let span = layout.block_span(stream.size, index);
+                let block = BlockKey { version, index };
+                if span.start < stream.first
+                    || span.end > stream.last + 1
+                    || self.store.get(&block).is_some()
+                    || self.in_flight.contains_key(&block)
+                {
+                    continue;
+                }
+                if let Some(location) =
+                    self.admit_owned(&stream.key, stream.size, block, placement, false, true)
+                {
+                    self.write(
+                        location,
+                        origin,
+                        span.start - stream.first,
+                        span.end - span.start,
+                    );
+                }
             }
         }
         self.unref(version);
+        if limit <= stream.last {
+            stream.next = limit;
+            self.streams.insert(origin, stream);
+        }
     }
 
     fn revalidated(
@@ -2714,10 +2763,14 @@ impl Node {
             Answer::Body { head, first, last } => (head, first, last),
         };
         let layout = self.config.layout;
-        let beyond_home = layout
-            .runs(key, meta.size, first, last)
-            .iter()
-            .any(|(placement, _, _)| self.ring.owner(placement.hash()) != Some(self.id));
+        // Waiters may share an already streaming GET without planning
+        // any fills. All other large bodies need the gateway's window.
+        let joining = self.joining(VersionId::of(key, &meta.etag), first, last);
+        let beyond_home = joining.is_none()
+            && (last - first >= self.config.read_ahead.max(1)
+                || layout
+                    .runs(key, meta.size, first, last)
+                    .any(|(placement, _, _)| self.ring.owner(placement.hash()) != Some(self.id)));
         if beyond_home {
             self.waiting.remove(&id);
             let hot = self.hints.remove(&id).unwrap_or_default();
@@ -2735,6 +2788,11 @@ impl Node {
             last,
         };
         self.plan_body(id, key, &meta.etag.clone(), meta.size, body);
+    }
+
+    fn joining(&self, version: VersionId, first: u64, last: u64) -> Option<(OriginRequestId, u64)> {
+        let (origin, arriving, start, end) = self.arriving?;
+        (arriving == version && start <= first && last <= end).then_some((origin, start))
     }
 
     /// Plans the body of bytes `first..=last` of a version: stored blocks,
@@ -2759,11 +2817,7 @@ impl Node {
         let mut holds = Holds::default();
         // A request queued behind a first fetch reads its body while the
         // body arrives, if the body holds every byte it asks for.
-        if let Some((origin, arriving, start, end)) = self.arriving
-            && arriving == version
-            && start <= first
-            && last <= end
-        {
+        if let Some((origin, start)) = self.joining(version, first, last) {
             body.push(Segment::Origin {
                 origin,
                 offset: first - start,
@@ -3384,6 +3438,7 @@ impl Node {
         if !request.answered || request.readers > 0 {
             return;
         }
+        self.streams.remove(&origin);
         let request = self.origins.remove(&origin).expect("released body exists");
         for block in request.blocks {
             if self.in_flight.get(&block) == Some(&origin) {
@@ -3420,11 +3475,29 @@ impl Node {
     ) -> Option<Location> {
         let layout = self.config.layout;
         let placement = layout.placement(key, size, block.index).hash();
-        let owns = self.ring.owner(placement) == Some(self.id) || self.leased(placement);
+        if !self.owns(placement) {
+            return None;
+        }
+        self.admit_owned(key, size, block, placement, skip_doorkeeper, missed)
+    }
+
+    fn owns(&self, placement: PlacementHash) -> bool {
+        self.ring.owner(placement) == Some(self.id) || self.leased(placement)
+    }
+
+    fn admit_owned(
+        &mut self,
+        key: &ObjectKey,
+        size: u64,
+        block: BlockKey,
+        placement: PlacementHash,
+        skip_doorkeeper: bool,
+        missed: bool,
+    ) -> Option<Location> {
+        let layout = self.config.layout;
         // A block whose failed write reads still hold keeps its entry until
         // they let go, so this fetch serves without storing it.
-        if !owns
-            || self.unwritten.contains(&block)
+        if self.unwritten.contains(&block)
             || self.store.get(&block).is_some_and(|entry| entry.purged())
         {
             return None;
@@ -3710,6 +3783,7 @@ mod tests {
                 max_slot: 64,
             },
             doorkeeper_window: 16,
+            read_ahead: 256,
             fill_budget: 1_024,
             metadata_capacity,
             origin_timeout: 1_000,
@@ -3770,6 +3844,62 @@ mod tests {
                 }
             )));
         }
+    }
+
+    #[test]
+    fn a_first_fetch_admits_in_batches_and_a_purge_stops_it() {
+        let mut config = config(16);
+        config.default_policy.admit_on_first_read = true;
+        config.read_ahead = 128;
+        let member = Member {
+            id: NodeId(0),
+            weight: NonZeroU32::MIN,
+        };
+        let mut node = Node::new(NodeId(0), Ring::new(1, vec![member]), config);
+        let read = || Read::Object {
+            request: Request::get(key("stream")),
+            direct: false,
+            stale: None,
+        };
+        node.on_request(Time(0), GatewayRequestId(1), read());
+        node.on_request(Time(0), GatewayRequestId(2), read());
+        let origin = OriginRequestId(0);
+        node.drain();
+        let head = ResponseHead {
+            content_length: 1024,
+            etag: Some(meta("v").etag),
+            ..ResponseHead::status(200)
+        };
+        node.on_origin_response(Time(1), origin, head);
+        let writes = |actions: &[Action]| {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Write { offset, .. } => Some(*offset),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = node.drain();
+        assert_eq!(
+            first
+                .iter()
+                .filter(|a| matches!(a, Action::Respond { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(writes(&first), [0, 64]);
+        assert_eq!(node.next_admission(origin), Some(128));
+        node.on_stream_progress(origin);
+        assert_eq!(writes(&node.drain()), [128, 192]);
+        // A new gateway without metadata must plan this known body in
+        // windows even on a one-member ring.
+        node.on_request(Time(2), GatewayRequestId(3), read());
+        assert!(matches!(node.drain().as_slice(), [Action::Metadata { .. }]));
+        node.on_purge(Time(3), &key("stream"), false);
+        assert_eq!(node.next_admission(origin), None);
+        node.on_stream_progress(origin);
+        assert!(writes(&node.drain()).is_empty());
     }
 
     /// A warm check that went out before a write through the home, and

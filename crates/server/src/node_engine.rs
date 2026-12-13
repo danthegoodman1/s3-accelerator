@@ -75,8 +75,9 @@ enum Body {
     Held(Bytes),
     /// A body whose head just arrived, gathering its readers.
     Arriving(Vec<Reader>),
-    /// A body passing through to the readers it had as its head arrived.
-    Passing,
+    /// Reply readers are fixed after the head. Writes for later frames
+    /// join as the driver crosses each block batch.
+    Passing(Vec<Gathering>),
     /// The home's region of an upload, by each range's start, which holds
     /// `reserved` bytes of the warming budget.
     Kept {
@@ -612,8 +613,8 @@ impl NodeEngine {
                     Some(bytes) => self.work.writes.push((location, bytes)),
                     None => self.node.on_write_failed(location),
                 },
-                // Only a body's first readers read it as it passes.
-                Some(Body::Passing) | None => self.node.on_write_failed(location),
+                Some(Body::Passing(slots)) => slots.push(Gathering::new(location, offset, len)),
+                None => self.node.on_write_failed(location),
             },
             node::Action::Record { location, record } => {
                 self.disk.journal(Entry::Record { location, record });
@@ -751,7 +752,7 @@ impl NodeEngine {
                     }
                     // The reply ends short, and the gateway reads the rest
                     // from elsewhere.
-                    Some(Body::Passing) | None => Part::Held {
+                    Some(Body::Passing(_)) | None => Part::Held {
                         bytes: Bytes::new(),
                         len,
                     },
@@ -1041,7 +1042,7 @@ async fn fetch(engine: SharedNode, origin: OriginRequestId, request: Request, st
         }
         let work = this.pump();
         let readers = match this.bodies.get_mut(&origin) {
-            Some(body) => match std::mem::replace(body, Body::Passing) {
+            Some(body) => match std::mem::replace(body, Body::Passing(Vec::new())) {
                 Body::Arriving(readers) => readers,
                 held => {
                     *body = held;
@@ -1050,11 +1051,12 @@ async fn fetch(engine: SharedNode, origin: OriginRequestId, request: Request, st
             },
             None => Vec::new(),
         };
-        (work, arriving.map(|body| (body, readers)))
+        let next = this.node.next_admission(origin);
+        (work, arriving.map(|body| (body, readers, next)))
     };
     start(&engine, work);
-    if let Some((body, readers)) = passing {
-        pass_through(&engine, body, readers).await;
+    if let Some((body, readers, next)) = passing {
+        pass_through(&engine, origin, body, readers, next).await;
     }
 }
 
@@ -1123,11 +1125,28 @@ struct Gathering {
     bytes: Vec<u8>,
 }
 
+impl Gathering {
+    fn new(location: Location, start: u64, len: u64) -> Self {
+        Self {
+            location,
+            start,
+            end: start + len,
+            bytes: Vec::new(),
+        }
+    }
+}
+
 /// Passes an arriving S3 body to its readers in lockstep: each chunk goes
 /// to every reply that reads it before the next chunk is read, so the
 /// slowest gateway paces S3. Each slot is written once its bytes are in.
 /// Readers of bytes that never arrive get a short reply, or a failed write.
-async fn pass_through(engine: &SharedNode, mut body: Incoming, readers: Vec<Reader>) {
+async fn pass_through(
+    engine: &SharedNode,
+    origin: OriginRequestId,
+    mut body: Incoming,
+    readers: Vec<Reader>,
+    mut next: Option<u64>,
+) {
     let mut replies = Vec::new();
     let mut gathering = Vec::new();
     for reader in readers {
@@ -1141,12 +1160,7 @@ async fn pass_through(engine: &SharedNode, mut body: Incoming, readers: Vec<Read
                 location,
                 offset,
                 len,
-            } => gathering.push(Gathering {
-                location,
-                start: offset,
-                end: offset + len,
-                bytes: Vec::new(),
-            }),
+            } => gathering.push(Gathering::new(location, offset, len)),
         }
     }
     let mut position = 0;
@@ -1162,6 +1176,21 @@ async fn pass_through(engine: &SharedNode, mut body: Incoming, readers: Vec<Read
             Ok(None) | Err(_) => break,
         };
         let chunk_end = position + chunk.len() as u64;
+        // One frame can cross several boundaries. Sign up each write
+        // before passing any of that frame to the corresponding slot.
+        while !replies.is_empty() && next.is_some_and(|offset| offset < chunk_end) {
+            let work = {
+                let mut this = engine.borrow_mut();
+                this.node.on_stream_progress(origin);
+                let work = this.pump();
+                if let Some(Body::Passing(slots)) = this.bodies.get_mut(&origin) {
+                    gathering.append(slots);
+                }
+                next = this.node.next_admission(origin);
+                work
+            };
+            start(engine, work);
+        }
         for (start, end, chunks) in &mut replies {
             let (from, to) = (position.max(*start), chunk_end.min(*end));
             if from < to

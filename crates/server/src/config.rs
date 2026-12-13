@@ -427,9 +427,8 @@ pub struct CacheConfig {
     /// How long a gateway keeps metadata of immutable buckets, so a purge
     /// reaches every gateway within it.
     pub purge_window_ms: u64,
-    /// Bytes of a response's body a gateway asks nodes for ahead of the
-    /// part it forwards: a miss holds at most this much of each owner's
-    /// fill budget.
+    /// Outstanding range bytes per response, including the part in transit.
+    /// The home also uses this limit to plan known bodies and stream writes.
     pub read_ahead: u64,
     /// How long a node waits for S3, and a gateway for a node, before
     /// giving up; and how long a gateway routes around a node that timed
@@ -580,6 +579,7 @@ impl CacheConfig {
                 max_slot: self.block_size,
             },
             doorkeeper_window: self.doorkeeper_window,
+            read_ahead: self.read_ahead,
             fill_budget: self.fill_budget,
             metadata_capacity: self.metadata_capacity,
             origin_timeout: self.origin_timeout_ms,

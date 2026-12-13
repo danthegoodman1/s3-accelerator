@@ -148,6 +148,31 @@ async fn a_large_object_streams_through_the_cache() {
         .await;
 }
 
+/// Many small batches, with boundaries inside HTTP frames. With all
+/// blocks admitted the second GET, including the short tail, is a hit.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stream_stores_blocks_beyond_the_first_window() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, origin) = start_origin().await;
+            origin.size.set((2 << 20) + 57);
+            let policy = "[cache.buckets.bucket]\nimmutable = true\nadmit_on_first_read = true";
+            let cache = "block_size = 4096\nextent_size = 1048576\nextents = 4\nread_ahead = 12288";
+            let server =
+                Server::start_with(port, &data_dir(), r#"{ bucket = "bucket" }"#, policy, cache)
+                    .await;
+            let body = origin.object("/bucket/batches");
+            for _ in 0..2 {
+                let (status, bytes) =
+                    send(server.port, "GET", "/bucket/batches", "", &[], vec![]).await;
+                assert_eq!(status, 200);
+                assert!(bytes == body);
+            }
+            assert_eq!(origin.requests.get(), 1);
+        })
+        .await;
+}
+
 /// A response's pages stay in socket queues after `sendfile` returns, until
 /// the client reads them. The cache holds one block, so the next object's
 /// block goes into the same slot; that write waits until the stalled client

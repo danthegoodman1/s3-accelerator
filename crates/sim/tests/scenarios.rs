@@ -946,6 +946,7 @@ fn a_miss_within_the_read_ahead_window_stores_every_chunk() {
     sim.read(Request::head(key.clone())).unwrap();
     let (head, body) = sim.read(Request::get(key.clone())).unwrap();
     assert_eq!((head.status, body.len()), (200, 1_024));
+    assert_eq!(sim.summary().peak_range_bytes, 128);
     let before = sim.summary().origin_requests;
     let (head, _) = sim.read(Request::get(key.clone())).unwrap();
     assert_eq!(head.status, 200);

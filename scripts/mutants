@@ -59,6 +59,17 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("the home plans an entire large hit",
+     [(NODE, "last - first >= self.config.read_ahead.max(1)", "false")]),
+    ("a streaming GET admits the whole body at its head",
+     [(NODE, "let blocks = (self.config.read_ahead / layout.block_size()).clamp(1, 64);",
+       "let blocks = layout.block_count(stream.size);")]),
+    ("a purge lets a stream repopulate later blocks",
+     [(NODE, "self.streams.retain(|_, stream| &stream.key != key);", "")]),
+    ("a server never schedules later stream writes",
+     [(NODE_ENGINE, "let next = this.node.next_admission(origin);", "let next = None;")]),
+    ("a cut response ignores read ahead on resume",
+     [(GATEWAY, "ahead.next += available.min(unasked);", "ahead.next += if ahead.tried.is_empty() {available.min(unasked)} else {unasked};")]),
     ("a gateway misses an endpoint change",
      [(GATEWAY_ENGINE, "self.gateway.on_routes_changed(now, node, remote);", "")]),
     ("a stale ring moves the endpoint back",
@@ -368,7 +379,7 @@ MUTANTS = [
     ),
     (
         "nodes store blocks they do not own",
-        [(NODE, "let owns = self.ring.owner(placement) == Some(self.id) || self.leased(placement);", "let owns = true;")],
+        [(NODE, "self.ring.owner(placement) == Some(self.id) || self.leased(placement)", "true")],
     ),
     (
         "gateway metadata used past the bucket's ttl",
@@ -660,7 +671,7 @@ MUTANTS = [
     ),
     (
         "a home's cut body resumes from its start",
-        [(GATEWAY, "let first = start + copied;", "let first = start;")],
+        [(GATEWAY, "next: start + copied,", "next: start,")],
     ),
     (
         "an early end cuts off the forward in progress",
@@ -688,8 +699,8 @@ MUTANTS = [
     ),
     (
         "a late reader joins a streaming body",
-        [(NODE, "if let Some(location) = self.admit(key, meta.size, block, false, true) {\n                self.write(location, origin, span.start - first, span.end - span.start);",
-          "self.track_in_flight(block, origin);\n            if let Some(location) = self.admit(key, meta.size, block, false, true) {\n                self.write(location, origin, span.start - first, span.end - span.start);")],
+        [(NODE, "if let Some(location) = self.admit_owned(&stream.key, stream.size, block, placement, false, true)",
+          "self.track_in_flight(block, origin); if let Some(location) = self.admit_owned(&stream.key, stream.size, block, placement, false, true)")],
     ),
     (
         "a fill spans more than a chunk",
@@ -795,8 +806,8 @@ MUTANTS = [
     ),
     (
         "a replica never stores a leased placement's blocks",
-        [(NODE, "let owns = self.ring.owner(placement) == Some(self.id) || self.leased(placement);",
-                "let owns = self.ring.owner(placement) == Some(self.id);")],
+        [(NODE, "self.ring.owner(placement) == Some(self.id) || self.leased(placement)",
+                "self.ring.owner(placement) == Some(self.id)")],
     ),
     (
         "a kept upload is stored without the ETag check",
@@ -1088,7 +1099,7 @@ MUTANTS = [
     ),
     (
         "a gateway asks for every chunk at once",
-        [(GATEWAY, "let now = self.window(&mut runs, 0);", "let now: Vec<Run> = runs.drain(..).collect();")],
+        [(GATEWAY, "ahead.next += available.min(unasked);", "ahead.next += unasked;")],
     ),
     (
         "the read-ahead window never moves",
@@ -1212,7 +1223,7 @@ MUTANTS = [
     ),
     (
         "one owner's window goes out as one part",
-        [(GATEWAY, "true => self.config.read_ahead / 2,", "true => u64::MAX,")],
+        [(GATEWAY, "true => (self.config.read_ahead / 2).max(1),", "true => u64::MAX,")],
     ),
     (
         "warmed blocks count as misses",
@@ -1244,7 +1255,7 @@ MUTANTS = [
     ),
     (
         "a window that holds the whole body goes out in halves",
-        [(GATEWAY, "let split = !runs.is_empty();\n        let dispatched", "let split = true;\n        let dispatched")],
+        [(GATEWAY, "let split = ahead.next <= ahead.last;", "let split = true;")],
     ),
     (
         "slot records are written on the event loop",

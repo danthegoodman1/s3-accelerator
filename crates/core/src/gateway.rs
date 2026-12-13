@@ -9,7 +9,7 @@
 //! object changed sends the read back, and the gateway forgets the metadata
 //! and plans again.
 //!
-//! The response starts once every part has answered, and the parts' bodies
+//! The response starts once the first part answers, and the parts' bodies
 //! follow in order. If a body ends early, the gateway asks the next
 //! candidates for the rest of that version; if the object changed, or no
 //! node can serve the rest, the response ends early and the client retries.
@@ -46,9 +46,7 @@ pub struct Config {
     /// How long the gateway keeps metadata of immutable objects, in
     /// milliseconds, so a purge reaches it within that time.
     pub purge_window: u64,
-    /// Bytes of a response's body the gateway asks nodes for ahead of the
-    /// part it forwards, so a miss holds at most this much of each owner's
-    /// fill budget.
+    /// Outstanding range bytes per response, including the part in transit.
     pub read_ahead: u64,
     /// Milliseconds a node has to answer before the gateway asks the next
     /// rendezvous candidate.
@@ -154,12 +152,10 @@ struct Ahead {
     key: ObjectKey,
     etag: ETag,
     size: u64,
-    runs: VecDeque<Run>,
-}
-
-/// Bytes a run holds.
-fn run_len(&(_, first, last): &Run) -> u64 {
-    last - first + 1
+    next: u64,
+    last: u64,
+    /// A resumed home response avoids failed nodes across windows.
+    tried: Vec<NodeId>,
 }
 
 enum Stage {
@@ -167,8 +163,8 @@ enum Stage {
     Planning,
     /// The home was asked, at `sent`.
     Home { sent: Time, order: u64 },
-    /// Parts were sent to their owners; the response starts once all
-    /// have answered.
+    /// Parts were sent to their owners. The first answer in byte order
+    /// starts the response.
     Parts {
         head: ResponseHead,
         parts: VecDeque<NodeRequestId>,
@@ -742,76 +738,67 @@ impl Gateway {
             Answer::Head(head) => return self.respond(id, head),
             Answer::Body { head, first, last } => (head, first, last),
         };
-        let mut runs: VecDeque<Run> = self.runs(&request.key, meta.size, first, last).into();
-        let now = self.window(&mut runs, 0);
-        let split = !runs.is_empty();
-        let dispatched =
-            self.dispatch_runs(id, &request.key, &meta.etag, meta.size, now, &[], split);
-        let Some(parts) = dispatched else {
-            let now = self.now;
-            self.find_ring(now);
+        let mut ahead = Ahead {
+            key: request.key,
+            etag: meta.etag.clone(),
+            size: meta.size,
+            next: first,
+            last,
+            tried: Vec::new(),
+        };
+        let Some(parts) = self.window(id, &mut ahead, last - first + 1) else {
+            self.find_ring(self.now);
             return self.respond(id, ResponseHead::status(503));
         };
         let read = self.reads.get_mut(&id).expect("planned read exists");
         read.stage = Stage::Parts { head, parts };
-        // With runs left, a read whose parts are all forwarded asks for
-        // more; without, it has asked for its whole body.
-        read.ahead = (!runs.is_empty()).then(|| Ahead {
-            key: request.key,
-            etag: meta.etag.clone(),
-            size: meta.size,
-            runs,
-        });
+        read.ahead = (ahead.next <= last).then_some(ahead);
     }
 
-    /// The runs to ask for next, from the front of `runs`, when `asked`
-    /// bytes are already asked for and not yet forwarded: up to the
-    /// read-ahead window, and at least one run when none is asked for.
-    fn window(&self, runs: &mut VecDeque<Run>, asked: u64) -> Vec<Run> {
-        let mut taken = Vec::new();
-        let mut total = asked;
-        while let Some(run) = runs.front() {
-            let len = run_len(run);
-            if total > 0 && total + len > self.config.read_ahead {
-                break;
-            }
-            total += len;
-            taken.push(runs.pop_front().expect("a run"));
+    /// Only materialize placements in the current window. The difference
+    /// between bytes left to forward and bytes left to plan is in flight.
+    fn window(
+        &mut self,
+        id: ClientRequestId,
+        ahead: &mut Ahead,
+        remaining: u64,
+    ) -> Option<VecDeque<NodeRequestId>> {
+        let unasked = ahead.last - ahead.next + 1;
+        let asked = remaining - unasked;
+        let available = self.config.read_ahead.max(1).saturating_sub(asked);
+        if available == 0 {
+            return Some(VecDeque::new());
         }
-        taken
+        let first = ahead.next;
+        ahead.next += available.min(unasked);
+        let split = ahead.next <= ahead.last;
+        let runs = self
+            .config
+            .layout
+            .runs(&ahead.key, ahead.size, first, ahead.next - 1)
+            .map(|(placement, start, end)| (placement.hash(), start, end))
+            .collect();
+        self.dispatch_runs(
+            id,
+            &ahead.key,
+            &ahead.etag,
+            ahead.size,
+            runs,
+            &ahead.tried,
+            split,
+        )
     }
 
     /// Asks for more of a streaming read's body as its window allows.
     fn ask_ahead(&mut self, id: ClientRequestId) {
-        let read = &self.reads[&id];
-        let Stage::Streaming {
-            parts, remaining, ..
-        } = &read.stage
-        else {
+        let read = self.reads.get_mut(&id).expect("a streaming read exists");
+        let Stage::Streaming { remaining, .. } = read.stage else {
             return;
         };
-        if *remaining == 0 {
-            return;
-        }
-        let asked: u64 = parts
-            .iter()
-            .filter_map(|part| match &self.parts.get(part)?.what {
-                What::Range { runs, .. } => Some(runs.iter().map(run_len).sum::<u64>()),
-                What::Object(..) => None,
-            })
-            .sum();
-        let Some(mut ahead) = self.reads.get_mut(&id).and_then(|read| read.ahead.take()) else {
+        let Some(mut ahead) = read.ahead.take() else {
             return;
         };
-        let runs = self.window(&mut ahead.runs, asked);
-        let split = !ahead.runs.is_empty();
-        let dispatched = match runs.is_empty() {
-            true => Some(VecDeque::new()),
-            false => {
-                let (key, etag, size) = (&ahead.key, &ahead.etag, ahead.size);
-                self.dispatch_runs(id, key, etag, size, runs, &[], split)
-            }
-        };
+        let dispatched = self.window(id, &mut ahead, remaining);
         let Some(dispatched) = dispatched else {
             return self.abort(id);
         };
@@ -819,20 +806,9 @@ impl Gateway {
         if let Stage::Streaming { parts, .. } = &mut read.stage {
             parts.extend(dispatched);
         }
-        if !ahead.runs.is_empty() {
+        if ahead.next <= ahead.last {
             read.ahead = Some(ahead);
         }
-    }
-
-    /// Bytes `first..=last` of an object of `size` bytes, as runs that
-    /// share a placement.
-    fn runs(&self, key: &ObjectKey, size: u64, first: u64, last: u64) -> Vec<Run> {
-        self.config
-            .layout
-            .runs(key, size, first, last)
-            .into_iter()
-            .map(|(placement, start, end)| (placement.hash(), start, end))
-            .collect()
     }
 
     /// Sends runs of a version's bytes to their targets, one part per run
@@ -852,20 +828,23 @@ impl Gateway {
         split: bool,
     ) -> Option<VecDeque<NodeRequestId>> {
         let most = match split {
-            true => self.config.read_ahead / 2,
+            true => (self.config.read_ahead / 2).max(1),
             false => u64::MAX,
         };
         let mut groups: Vec<(NodeId, Vec<Run>)> = Vec::new();
-        for run in runs {
-            let node = self.spread(run.0, tried)?;
-            match groups.last_mut() {
-                Some((target, runs))
-                    if *target == node
-                        && runs.iter().map(run_len).sum::<u64>() + run_len(&run) <= most =>
-                {
-                    runs.push(run)
+        for (placement, mut start, last) in runs {
+            let node = self.spread(placement, tried)?;
+            // A window may be smaller than one placement.
+            while start <= last {
+                let end = last.min(start.saturating_add(most - 1));
+                let run = (placement, start, end);
+                match groups.last_mut() {
+                    Some((target, runs)) if *target == node && end - runs[0].1 < most => {
+                        runs.push(run)
+                    }
+                    _ => groups.push((node, vec![run])),
                 }
-                _ => groups.push((node, vec![run])),
+                start = end + 1;
             }
         }
         let parts = groups
@@ -1087,6 +1066,8 @@ impl Gateway {
     /// after `copied` bytes, from the same version.
     fn resume(&mut self, id: ClientRequestId, part: Part, copied: u64) {
         let answer = part.answer.expect("a forwarded part answered");
+        let mut tried = part.tried;
+        tried.push(part.node);
         let rest = match part.what {
             // Only a body of the bytes asked for can be resumed.
             What::Range { .. } if answer.status != 206 => None,
@@ -1115,16 +1096,20 @@ impl Gateway {
                     (206, Some(range)) => Some((range.first, range.size)),
                     _ => None,
                 };
-                answer.etag.clone().zip(span).map(|(etag, (start, size))| {
-                    let first = start + copied;
-                    let last = start + answer.content_length - 1;
-                    let runs = self.runs(&request.key, size, first, last);
-                    (request.key, etag, size, runs)
-                })
+                let Some((etag, (start, size))) = answer.etag.zip(span) else {
+                    return self.abort(id);
+                };
+                self.reads.get_mut(&id).expect("streaming read").ahead = Some(Ahead {
+                    key: request.key,
+                    etag,
+                    size,
+                    next: start + copied,
+                    last: start + answer.content_length - 1,
+                    tried,
+                });
+                return self.ask_ahead(id);
             }
         };
-        let mut tried = part.tried;
-        tried.push(part.node);
         let parts = rest.and_then(|(key, etag, size, runs)| {
             self.dispatch_runs(id, &key, &etag, size, runs, &tried, false)
         });
@@ -1684,6 +1669,53 @@ mod tests {
         gateway.on_ring_version(Time(110), NodeId(0), gateway.ring().version(), 0);
         gateway.on_tick(Time(1_000));
         assert_eq!(finds(&mut gateway), 0);
+    }
+
+    #[test]
+    fn a_short_home_response_resumes_in_bounded_windows() {
+        for (size, window, copied) in [(1 << 30, 64 << 20, 1 << 20), (1 << 40, 37, (1 << 39) + 3)] {
+            let mut gateway = gateway();
+            gateway.config.layout = Layout::new(1 << 20, 16);
+            gateway.config.read_ahead = window;
+            let id = ClientRequestId(1);
+            gateway.on_request(
+                Time(0),
+                id,
+                Request::get(ObjectKey {
+                    bucket: "b".into(),
+                    key: "k".into(),
+                }),
+            );
+            let home = sends(&gateway.drain())[0];
+            let failed = gateway.parts[&home].node;
+            let etag = ETag("\"v1\"".into());
+            let head = ResponseHead {
+                content_length: size,
+                etag: Some(etag.clone()),
+                ..ResponseHead::status(200)
+            };
+            gateway.on_node_response(Time(1), home, head, None, false);
+            gateway.drain();
+            gateway.on_forwarded(Time(2), home, copied);
+            let mut next = copied;
+            for action in gateway.drain() {
+                if let Action::Send {
+                    node,
+                    read: Read::Range(range),
+                    ..
+                } = action
+                {
+                    assert_ne!(node, failed);
+                    assert_eq!(range.etag, etag);
+                    assert_eq!(range.first, next);
+                    next = range.last + 1;
+                }
+            }
+            assert_eq!(next - copied, window);
+            assert_eq!(gateway.reads[&id].ahead.as_ref().unwrap().next, next);
+            gateway.on_cancel(id);
+            assert!(gateway.parts.is_empty());
+        }
     }
 
     /// With one owner, a read-ahead window goes out as parts of at most half

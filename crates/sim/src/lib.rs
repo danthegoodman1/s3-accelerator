@@ -463,6 +463,7 @@ impl Options {
                 max_slot: self.block_size,
             },
             doorkeeper_window: self.doorkeeper_window,
+            read_ahead: self.block_size * self.chunk_blocks * self.read_ahead_chunks,
             fill_budget: self.block_size * self.fill_budget_blocks,
             metadata_capacity: self.metadata_capacity,
             origin_timeout: self.origin_timeout,
@@ -995,6 +996,8 @@ pub struct Simulator {
     /// metadata rather than blocks.
     peer_reads: BTreeMap<(usize, OriginRequestId), bool>,
     gateway_bodies: BTreeMap<(usize, NodeRequestId), Body>,
+    /// Independent accounting from the driver's send and release events.
+    ranges: BTreeMap<(usize, NodeRequestId), (ClientRequestId, u64)>,
     origin_bodies: BTreeMap<(usize, OriginRequestId), Body>,
     /// Scripted cuts: the next body a node sends, or S3 sends a node, that
     /// is longer than the given length ends there.
@@ -1163,6 +1166,7 @@ impl Simulator {
             node_requests: BTreeMap::new(),
             peer_reads: BTreeMap::new(),
             gateway_bodies: BTreeMap::new(),
+            ranges: BTreeMap::new(),
             origin_bodies: BTreeMap::new(),
             client_responses: BTreeMap::new(),
             cut_responses: BTreeMap::new(),
@@ -1916,6 +1920,8 @@ impl Simulator {
         self.watched.remove(&read);
         let pending = self.requests.remove(&read).expect("a pending read");
         self.in_flight[pending.client] -= 1;
+        self.ranges
+            .retain(|&(g, _), (r, _)| g != gateway || *r != request);
         self.gateways[gateway].on_cancel(request);
         self.drain_gateway(gateway)
     }
@@ -2252,6 +2258,7 @@ impl Simulator {
         let stranded = self.gateway_requests.len()
             + self.node_requests.len()
             + self.gateway_bodies.len()
+            + self.ranges.len()
             + self.origin_bodies.len()
             + self.client_responses.len()
             + self.held_forwards.len()
@@ -2757,6 +2764,7 @@ impl Simulator {
                 },
             ) => {
                 self.summary.retries += 1;
+                self.ranges.remove(&(gateway, id));
                 self.gateways[gateway].on_node_stale(now, id);
                 self.gateways[gateway].on_ring_version(now, NodeId(node as u64), version, down);
                 self.drain_gateway(gateway)
@@ -2771,6 +2779,7 @@ impl Simulator {
             }
             (Address::Gateway(gateway), Message::NodeRefused { id }) => {
                 self.summary.refused += 1;
+                self.ranges.remove(&(gateway, id));
                 self.gateways[gateway].on_node_unreachable(now, id);
                 self.drain_gateway(gateway)
             }
@@ -3111,9 +3120,20 @@ impl Simulator {
                 if self.cancelled.remove(&(node, origin)) {
                     return Ok(());
                 }
+                let arrived = body.bytes.len() as u64;
                 self.origin_bodies.insert((node, origin), body);
                 self.node(node).on_origin_response(now, origin, head);
                 self.drain_node(node)?;
+                // The model delivers one frame, possibly short. Gather
+                // writes for each boundary it crosses before consuming it.
+                while self
+                    .node(node)
+                    .next_admission(origin)
+                    .is_some_and(|offset| offset < arrived)
+                {
+                    self.node(node).on_stream_progress(origin);
+                    self.drain_node(node)?;
+                }
                 if self.streaming.remove(&(node, origin)) {
                     self.started.insert((node, origin));
                 }
@@ -3207,7 +3227,30 @@ impl Simulator {
         }
         for action in self.gateways[gateway].drain() {
             match action {
-                gateway::Action::Send { node, id, read, .. } => {
+                gateway::Action::Send {
+                    node,
+                    id,
+                    read,
+                    request,
+                } => {
+                    if let Read::Range(range) = &read {
+                        self.ranges
+                            .insert((gateway, id), (request, range.last - range.first + 1));
+                        let outstanding: u64 = self
+                            .ranges
+                            .iter()
+                            .filter(|&(&(g, _), &(r, _))| g == gateway && r == request)
+                            .map(|(_, (_, len))| len)
+                            .sum();
+                        self.summary.peak_range_bytes =
+                            self.summary.peak_range_bytes.max(outstanding);
+                        let limit = self.options.block_size
+                            * self.options.chunk_blocks
+                            * self.options.read_ahead_chunks;
+                        if outstanding > limit.max(1) {
+                            return Err(self.failure(format!("gateway {gateway} requested {outstanding} bytes for {request:?} with a {limit}-byte window")));
+                        }
+                    }
                     let node = self.route(node.0 as usize, &read);
                     if self.trace {
                         eprintln!(
@@ -3286,8 +3329,11 @@ impl Simulator {
                 }
                 // A node may already be running the request. Let its
                 // reply race the cancellation and check late-body disposal.
-                gateway::Action::Cancel { .. } => {}
+                gateway::Action::Cancel { id } => {
+                    self.ranges.remove(&(gateway, id));
+                }
                 gateway::Action::Discard { id } => {
+                    self.ranges.remove(&(gateway, id));
                     if self.gateway_bodies.remove(&(gateway, id)).is_none() {
                         return Err(
                             self.failure(format!("gateway {gateway} discarded {id:?} twice"))
@@ -3395,6 +3441,7 @@ impl Simulator {
                 .expect("a started response");
             self.respond_to_client(gateway, request, head, body)?;
         }
+        self.ranges.remove(&(gateway, from));
         self.gateways[gateway].on_forwarded(Time(self.now), from, bytes.len() as u64);
         self.drain_gateway(gateway)
     }
@@ -4172,6 +4219,8 @@ impl Simulator {
 /// A run's outcome. Two runs of one seed produce equal summaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
+    /// Maximum outstanding range bytes for a single client read.
+    pub peak_range_bytes: u64,
     pub seed: u64,
     pub ticks: u64,
     pub statuses: BTreeMap<u16, u64>,
