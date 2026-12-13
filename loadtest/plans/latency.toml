@@ -3,7 +3,7 @@
 # A busy fill can run out of budget, and a restart clears the doorkeeper.
 # Replay the small keys too, so first-use checks finish before timing.
 # Check for zero S3 reads, verifications and NVMe reads during timed hits.
-# Retain the exact smoke dataset and seed across both builds.
+# Keep the dataset and seed in sync with smoke.toml.
 [dataset]
 prefix = "smoke/v1"
 seed = 1

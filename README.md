@@ -1,6 +1,6 @@
 # s3-accelerator
 
-A per-zone NVMe read cache for S3 that serves hits in under a millisecond, replicates hot objects, and stays warm when the cluster resizes.
+A per-zone NVMe read cache for S3 that replicates hot objects and stays warm when the cluster resizes.
 
 Clients keep their S3 SDKs and point them at the cache. S3 stays the source of truth.
 
@@ -30,6 +30,15 @@ Clients keep their S3 SDKs and point them at the cache. S3 stays the source of t
 
 ## Performance
 
+One EC2 storage node served **74.4 Gb/s** of warm 256 MiB objects on a 75 Gb/s link. With 16 concurrent reads, time to first byte was **1.839 ms at p50 and 3.919 ms at p99**. On the same hosts, 4 KiB ranges reached 15,052 reads/s with 1.767 ms p99. Sharing the connections with large downloads raised range p99 to 2.575 ms.
+
+![First-byte latency and throughput for short ranges, whole objects and a mixed workload on EC2](docs/first-byte.svg)
+
+See the [EC2 results and setup](BENCHMARKS.md#warm-reads-on-ec2), [local hits](BENCHMARKS.md#local-time-to-first-byte) and [core planning and recovery costs](BENCHMARKS.md#bounded-planning-and-recovery). The EC2 measurements cover one pair of hosts with plaintext connections. Host placement and network load can change latency.
+
+<details>
+<summary>Earlier 192-member scale test against S3</summary>
+
 ![Two tests over time: 256 MiB objects and 4 KiB ranges, each with every storage node host's throughput, reads per second and block hit rate, and every client host's time to first byte](docs/scale-test.png)
 
 *Top: 256 MiB objects. Each storage host sends about 170 Gb/s, and first byte stays near 1.7 ms. Bottom: 4 KiB ranges at 1.84 million reads a second, with first byte under 1 ms. Each line is one storage host, or in the latency panels, one client host.*
@@ -54,7 +63,9 @@ Small objects are 4 to 256 KiB. Connections are per client.
 - **Misses** run at 78 to 100% of S3's own speed.
 - **Hosts vary.** Two identical fleets launched the same day differed up to fourfold. See [Tuning](#tuning).
 
-[`loadtest/plans/scale.toml`](loadtest/plans/scale.toml) reruns this historical scale test. The [same-host latency comparison](BENCHMARKS.md#time-to-first-byte-on-the-same-ec2-hosts) covers two smaller fleets. With the bounded planner, 256 MiB reads on a single node had lower latency at [30 requests/s](BENCHMARKS.md#same-offered-load). At saturation, [returning the first range with metadata](BENCHMARKS.md#bulk-reads-and-queueing) helped. The VM still had higher p99 than the original build. [Core benchmarks](BENCHMARKS.md#bounded-planning-and-recovery) isolate planning and recovery costs.
+[`loadtest/plans/scale.toml`](loadtest/plans/scale.toml) reruns this scale test.
+
+</details>
 
 ## Quick start
 
@@ -372,9 +383,7 @@ Keep the default when latency matters. Set `0` for batch jobs that want the last
 
 **Equal weights.** Give every node the same weight when you can. Nodes then rank keys by hash alone, which saved a tenth of each storage host's CPU in the scale test.
 
-**Hosts vary.** Load-test a new fleet before trusting it. In our tests, one fleet ran at a quarter of another identical fleet's speed. Compare hosts with each other and replace outliers. The load test's report shows each host's CPU, network, retransmissions and dropped packets. `ethtool -S` shows a network card's `allowance_exceeded` counters. Even on one fleet, a burstable host can change speed during a test. [Compare warmed builds](loadtest/README.md#compare-warm-reads-across-builds) at the same network rate and check for first-use verification after a restart.
-
-**CPU idle states.** On an i4i.32xlarge, limiting CPU wake-up time to 10 µs on both hosts reduced p99 for 16 concurrent 4 KiB readers from 0.437 to 0.283 ms. With concurrent large transfers, p99 rose from 1.983 to 2.447 ms. [The same tests on bare metal](BENCHMARKS.md#bare-metal-and-a-vm-with-the-same-network-rating) gave different results. Measure a representative mix before tuning the hosts.
+**Hosts vary.** Load-test a new fleet before trusting it. In our tests, one fleet ran at a quarter of another identical fleet's speed. Compare hosts with each other and replace outliers. The load test's report shows each host's CPU, network, retransmissions and dropped packets. `ethtool -S` shows a network card's `allowance_exceeded` counters. [Check that reads are warm](loadtest/README.md#measure-warm-reads) after a restart. First-use checksum checks can affect latency even when every read hits. Measure short reads alongside large transfers to see how they share the network.
 
 **Gateway CPU.** A sidecar gateway shares its host with the application. At 6 million reads a second, the client hosts were 80% busy.
 
@@ -421,4 +430,4 @@ cargo run --release -p s3-accelerator-sim -- 0 --seeds 10000   # seeds 0 to 9,99
 
 ### Benchmarks and load tests
 
-`crates/bench` measures one machine. `loadtest/README.md` runs a cluster on EC2 against real S3. [BENCHMARKS.md](BENCHMARKS.md) records every run.
+[BENCHMARKS.md](BENCHMARKS.md) covers the local benchmarks and results. The [load test guide](loadtest/README.md) explains how to run a cluster on EC2 against real S3.

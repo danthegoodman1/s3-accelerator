@@ -45,13 +45,23 @@ loadtest/loadtest ssh client-0 -L 9090:localhost:9090 -N
 
 Finish with `terraform destroy` in `loadtest/terraform`.
 
-## Compare warm reads across builds
+## Measure warm reads
 
-Keep the instances, dataset, cache sizes, placement, connections and load generator fixed. Start with the smoke dataset and run its two fill steps. Run the latency plan after deploying each server binary. Alternate the builds and keep each report. The first pass after an upgrade may verify every existing block, even at a 100% block hit rate. If the initial fills ran out of space in the fill budget, the first read after restart can also put keys back in the doorkeeper. The second pass gives them another chance at admission.
+For the [single-node EC2 results](../BENCHMARKS.md#warm-reads-on-ec2), set Terraform’s `node_count = 1`, `standby_count = 0`, `client_count = 1`, `node_type = "i4i.32xlarge"` and `client_type = "c6in.32xlarge"`. Set `cache_gib = 64` in [settings.toml](settings.toml) and keep the default sidecar gateway and plaintext transport. After `loadtest/loadtest up`, seed the fresh cluster and run the fills and timed reads.
 
-For each timed step, check that every request succeeded, the node metrics show zero S3 reads and no increase in `s3accel_node_verified_blocks_total`, and the hosts read zero bytes from cache disks. The report shows a **Recovery checks** note when any recovered blocks needed checksum verification, even if all reads hit. If a counter moved, report that step separately. Check bandwidth allowance counters and the five-second network samples alongside p50 and p99. For burstable hosts, keep the two sides of a rate change separate. For example, [AWS lists](https://docs.aws.amazon.com/ec2/latest/instancetypes/so.html) a 4.687 Gb/s baseline and 12 Gb/s burst for i4i.2xlarge. A network saturated by concurrent readers can dominate tail latency. See the [paired results](../BENCHMARKS.md#time-to-first-byte-on-the-same-ec2-hosts).
+```console
+loadtest/loadtest seed loadtest/plans/latency.toml
+loadtest/loadtest run loadtest/plans/smoke.toml --steps fill-small,fill-large
+loadtest/loadtest run loadtest/plans/latency.toml
+```
 
-When the builds sustain different rates at the same concurrency, repeat the comparison with a fixed offered load. Set `rate` on `hits-large` to a number of GETs per second **per client host** that both builds can sustain. For one client, `rate = 30` offers 7.5 GiB/s. The generator includes delays from each request’s scheduled start, including timer rounding, so keep fixed-rate and closed-loop results separate.
+Finish with `terraform destroy` in `loadtest/terraform`.
+
+The fill budget can run out during the first two passes. The latency plan reads the large keys twice more at low concurrency to give those blocks another chance at admission. It also reads the small keys again. After a restart, first-use checksum checks can add latency even at 100% block hits.
+
+For each timed step, check that every request succeeded, the node made zero S3 reads, `s3accel_node_verified_blocks_total` stayed flat and the cache disks read zero sectors. The report flags checksum work under **Recovery checks**. Check network allowance counters and five-second network samples alongside p50 and p99. Report steps with different network rates or recovery work separately.
+
+The plan uses closed-loop connections. To measure a fixed offered load, set `rate` on `hits-large` in GETs per second per client host. At `rate = 30`, one host offers 7.5 GiB/s. The timer then starts when each request is due, so it includes timer rounding and any wait for a connection. Keep those results separate from closed-loop timings.
 
 ## What each command does
 

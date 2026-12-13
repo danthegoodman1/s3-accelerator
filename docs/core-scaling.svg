@@ -1,81 +1,87 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 544" width="1100" height="544" role="img" aria-labelledby="title desc">
-  <title id="title">Time spent in the core on large reads, recovery and maintenance</title>
-  <desc id="desc">Release benchmark on one CPU. The median cold GET planning time for a 1 TiB object fell from 300 milliseconds to 2.46 microseconds. Dense recovery fell from 302 to 15.5 milliseconds. The time axis is logarithmic.</desc>
-  <rect width="1100" height="544" fill="#f8fafc" rx="16"/>
-  <g font-family="DejaVu Sans, sans-serif" fill="#14273d">
-    <text x="32" y="45" font-size="25" font-weight="bold">Time spent in the core</text>
-    <text x="32" y="73" font-size="16" fill="#445974">Median per operation on one CPU. Each step to the right takes 10× longer.</text>
-    <path d="M30 124 H1070" stroke="#acbfd0"/>
-    <text x="32" y="111" font-weight="bold" font-size="15">Operation</text>
-    <g font-size="15" font-weight="bold" text-anchor="end">
-      <text x="930" y="111" fill="#9b491c">Original</text>
-      <text x="1067" y="111" fill="#007368">Updated</text>
-    </g>
-    <path d="M332 124 V514" stroke="#d0dbe6" stroke-dasharray="3 4"/>
-    <text x="332" y="111" font-size="14" fill="#445974" text-anchor="middle">1 µs</text>
-    <path d="M409 124 V514" stroke="#d0dbe6" stroke-dasharray="3 4"/>
-    <text x="409" y="111" font-size="14" fill="#445974" text-anchor="middle">10 µs</text>
-    <path d="M486 124 V514" stroke="#d0dbe6" stroke-dasharray="3 4"/>
-    <text x="486" y="111" font-size="14" fill="#445974" text-anchor="middle">100 µs</text>
-    <path d="M563 124 V514" stroke="#d0dbe6" stroke-dasharray="3 4"/>
-    <text x="563" y="111" font-size="14" fill="#445974" text-anchor="middle">1 ms</text>
-    <path d="M640 124 V514" stroke="#d0dbe6" stroke-dasharray="3 4"/>
-    <text x="640" y="111" font-size="14" fill="#445974" text-anchor="middle">10 ms</text>
-    <path d="M717 124 V514" stroke="#d0dbe6" stroke-dasharray="3 4"/>
-    <text x="717" y="111" font-size="14" fill="#445974" text-anchor="middle">100 ms</text>
-    <g transform="translate(0 157)">
-      <text x="32" y="-2" font-size="16" font-weight="bold">Cold GET</text>
-      <text x="32" y="18" font-size="14" fill="#52657d">1 TiB object, 192 nodes</text>
-      <path d="M362.1 0 H753.8" stroke="#b0bfd0" stroke-width="4"/>
-      <circle cx="753.8" cy="0" r="7" fill="#b45522"/>
-      <rect x="355.1" y="-7" width="14" height="14" fill="#008477" rx="2"/>
-      <text x="930" y="6" font-size="17" text-anchor="end" fill="#9b491c">300 ms</text>
-      <text x="1067" y="6" font-size="17" font-weight="bold" text-anchor="end" fill="#007368">2.46 µs</text>
-    </g>
-    <g transform="translate(0 222)">
-      <text x="32" y="-2" font-size="16" font-weight="bold">Resume a short response</text>
-      <text x="32" y="18" font-size="14" fill="#52657d">1 TiB object, 3 nodes</text>
-      <path d="M325.3 0 H656.3" stroke="#b0bfd0" stroke-width="4"/>
-      <circle cx="656.3" cy="0" r="7" fill="#b45522"/>
-      <rect x="318.3" y="-7" width="14" height="14" fill="#008477" rx="2"/>
-      <text x="930" y="6" font-size="17" text-anchor="end" fill="#9b491c">16.3 ms</text>
-      <text x="1067" y="6" font-size="17" font-weight="bold" text-anchor="end" fill="#007368">0.82 µs</text>
-    </g>
-    <g transform="translate(0 287)">
-      <text x="32" y="-2" font-size="16" font-weight="bold">Rebuild the index</text>
-      <text x="32" y="18" font-size="14" fill="#52657d">65,536 occupied extents</text>
-      <path d="M654.6 0 H753.9" stroke="#b0bfd0" stroke-width="4"/>
-      <circle cx="753.9" cy="0" r="7" fill="#b45522"/>
-      <rect x="647.6" y="-7" width="14" height="14" fill="#008477" rx="2"/>
-      <text x="930" y="6" font-size="17" text-anchor="end" fill="#9b491c">302 ms</text>
-      <text x="1067" y="6" font-size="17" font-weight="bold" text-anchor="end" fill="#007368">15.5 ms</text>
-    </g>
-    <g transform="translate(0 352)">
-      <text x="32" y="-2" font-size="16" font-weight="bold">Rebuild a sparse index</text>
-      <text x="32" y="18" font-size="14" fill="#52657d">1 in 8 extents occupied</text>
-      <path d="M605.7 0 H708.8" stroke="#b0bfd0" stroke-width="4"/>
-      <circle cx="708.8" cy="0" r="7" fill="#b45522"/>
-      <rect x="598.7" y="-7" width="14" height="14" fill="#008477" rx="2"/>
-      <text x="930" y="6" font-size="17" text-anchor="end" fill="#9b491c">78.3 ms</text>
-      <text x="1067" y="6" font-size="17" font-weight="bold" text-anchor="end" fill="#007368">3.59 ms</text>
-    </g>
-    <g transform="translate(0 417)">
-      <text x="32" y="-2" font-size="16" font-weight="bold">Track distinct writes</text>
-      <text x="32" y="18" font-size="14" fill="#52657d">16,000 keys in one window</text>
-      <path d="M622.8 0 H723.9" stroke="#b0bfd0" stroke-width="4"/>
-      <circle cx="723.9" cy="0" r="7" fill="#b45522"/>
-      <rect x="615.8" y="-7" width="14" height="14" fill="#008477" rx="2"/>
-      <text x="930" y="6" font-size="17" text-anchor="end" fill="#9b491c">123 ms</text>
-      <text x="1067" y="6" font-size="17" font-weight="bold" text-anchor="end" fill="#007368">5.97 ms</text>
-    </g>
-    <g transform="translate(0 482)">
-      <text x="32" y="-2" font-size="16" font-weight="bold">First tick after fallback</text>
-      <text x="32" y="18" font-size="14" fill="#52657d">65,536 blocks, 192 nodes</text>
-      <path d="M521.4 0 H661.5" stroke="#b0bfd0" stroke-width="4"/>
-      <circle cx="661.5" cy="0" r="7" fill="#b45522"/>
-      <rect x="514.4" y="-7" width="14" height="14" fill="#008477" rx="2"/>
-      <text x="930" y="6" font-size="17" text-anchor="end" fill="#9b491c">19 ms</text>
-      <text x="1067" y="6" font-size="17" font-weight="bold" text-anchor="end" fill="#007368">288 µs</text>
-    </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 626" width="1100" height="626" role="img" aria-labelledby="title desc">
+  <title id="title">Core work by input size</title>
+  <desc id="desc">The first decision for a 1 TiB GET takes 2.22 µs. Rebuilding a full index with 65,536 extents takes 15.33 ms. Each panel starts at zero and has its own time scale.</desc>
+  <rect width="1100" height="626" rx="16" fill="#f6f9fb"/>
+  <g font-family="DejaVu Sans, sans-serif" fill="#122e44">
+    <text x="30" y="43" font-size="26" font-weight="bold">Core work by input size</text>
+    <text x="30" y="73" font-size="17" fill="#446077">Median on one CPU. Each panel starts at zero and uses its own time scale.</text>
+    <rect x="22" y="94" width="346" height="250" rx="10" fill="white" stroke="#dce6ec"/>
+    <text x="39" y="125" font-size="18" font-weight="bold">Start a cold GET</text>
+    <text x="39" y="150" font-size="15" fill="#446077">Object size in GiB · 192 members</text>
+    <rect x="63" y="199" width="54" height="105" rx="3" fill="#007466"/>
+    <text x="90" y="189" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">3.36 µs</text>
+    <text x="90" y="328" font-size="15" text-anchor="middle" fill="#446077">1</text>
+    <rect x="168" y="229.5" width="54" height="74.5" rx="3" fill="#007466"/>
+    <text x="195" y="219.5" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">2.38 µs</text>
+    <text x="195" y="328" font-size="15" text-anchor="middle" fill="#446077">64</text>
+    <rect x="273" y="234.4" width="54" height="69.6" rx="3" fill="#007466"/>
+    <text x="300" y="224.4" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">2.22 µs</text>
+    <text x="300" y="328" font-size="15" text-anchor="middle" fill="#446077">1,024</text>
+    <path d="M38 304h314" stroke="#cbdae2"/>
+    <rect x="377" y="94" width="346" height="250" rx="10" fill="white" stroke="#dce6ec"/>
+    <text x="394" y="125" font-size="18" font-weight="bold">Resume after 1 MiB</text>
+    <text x="394" y="150" font-size="15" fill="#446077">Object size in GiB · 3 members</text>
+    <rect x="418" y="199" width="54" height="105" rx="3" fill="#007466"/>
+    <text x="445" y="189" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">0.973 µs</text>
+    <text x="445" y="328" font-size="15" text-anchor="middle" fill="#446077">1</text>
+    <rect x="523" y="209.7" width="54" height="94.3" rx="3" fill="#007466"/>
+    <text x="550" y="199.7" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">0.874 µs</text>
+    <text x="550" y="328" font-size="15" text-anchor="middle" fill="#446077">64</text>
+    <rect x="628" y="213.6" width="54" height="90.4" rx="3" fill="#007466"/>
+    <text x="655" y="203.6" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">0.838 µs</text>
+    <text x="655" y="328" font-size="15" text-anchor="middle" fill="#446077">1,024</text>
+    <path d="M393 304h314" stroke="#cbdae2"/>
+    <rect x="732" y="94" width="346" height="250" rx="10" fill="white" stroke="#dce6ec"/>
+    <text x="749" y="125" font-size="18" font-weight="bold">Record writes</text>
+    <text x="749" y="150" font-size="15" fill="#446077">Distinct keys in one window</text>
+    <rect x="773" y="277.3" width="54" height="26.7" rx="3" fill="#245b86"/>
+    <text x="800" y="267.3" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">1.46 ms</text>
+    <text x="800" y="328" font-size="15" text-anchor="middle" fill="#446077">4,000</text>
+    <rect x="878" y="250.2" width="54" height="53.8" rx="3" fill="#245b86"/>
+    <text x="905" y="240.2" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">2.93 ms</text>
+    <text x="905" y="328" font-size="15" text-anchor="middle" fill="#446077">8,000</text>
+    <rect x="983" y="199" width="54" height="105" rx="3" fill="#245b86"/>
+    <text x="1010" y="189" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">5.72 ms</text>
+    <text x="1010" y="328" font-size="15" text-anchor="middle" fill="#446077">16,000</text>
+    <path d="M748 304h314" stroke="#cbdae2"/>
+    <rect x="22" y="355" width="346" height="250" rx="10" fill="white" stroke="#dce6ec"/>
+    <text x="39" y="386" font-size="18" font-weight="bold">Rebuild a full index</text>
+    <text x="39" y="411" font-size="15" fill="#446077">Extents · one block per extent</text>
+    <rect x="63" y="540.9" width="54" height="24.1" rx="3" fill="#245b86"/>
+    <text x="90" y="530.9" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">3.53 ms</text>
+    <text x="90" y="589" font-size="15" text-anchor="middle" fill="#446077">16,384</text>
+    <rect x="168" y="514.7" width="54" height="50.3" rx="3" fill="#245b86"/>
+    <text x="195" y="504.7" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">7.35 ms</text>
+    <text x="195" y="589" font-size="15" text-anchor="middle" fill="#446077">32,768</text>
+    <rect x="273" y="460" width="54" height="105" rx="3" fill="#245b86"/>
+    <text x="300" y="450" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">15.33 ms</text>
+    <text x="300" y="589" font-size="15" text-anchor="middle" fill="#446077">65,536</text>
+    <path d="M38 565h314" stroke="#cbdae2"/>
+    <rect x="377" y="355" width="346" height="250" rx="10" fill="white" stroke="#dce6ec"/>
+    <text x="394" y="386" font-size="18" font-weight="bold">Rebuild a sparse index</text>
+    <text x="394" y="411" font-size="15" fill="#446077">Extents · one in eight occupied</text>
+    <rect x="418" y="544.1" width="54" height="20.9" rx="3" fill="#245b86"/>
+    <text x="445" y="534.1" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">0.704 ms</text>
+    <text x="445" y="589" font-size="15" text-anchor="middle" fill="#446077">16,384</text>
+    <rect x="523" y="521.7" width="54" height="43.3" rx="3" fill="#245b86"/>
+    <text x="550" y="511.7" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">1.456 ms</text>
+    <text x="550" y="589" font-size="15" text-anchor="middle" fill="#446077">32,768</text>
+    <rect x="628" y="460" width="54" height="105" rx="3" fill="#245b86"/>
+    <text x="655" y="450" font-size="15" text-anchor="middle" fill="#245b86" font-weight="bold">3.532 ms</text>
+    <text x="655" y="589" font-size="15" text-anchor="middle" fill="#446077">65,536</text>
+    <path d="M393 565h314" stroke="#cbdae2"/>
+    <rect x="732" y="355" width="346" height="250" rx="10" fill="white" stroke="#dce6ec"/>
+    <text x="749" y="386" font-size="18" font-weight="bold">First tick after fallback</text>
+    <text x="749" y="411" font-size="15" fill="#446077">Blocks · 192 members</text>
+    <rect x="773" y="462.2" width="54" height="102.8" rx="3" fill="#007466"/>
+    <text x="800" y="452.2" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">0.283 ms</text>
+    <text x="800" y="589" font-size="15" text-anchor="middle" fill="#446077">16,384</text>
+    <rect x="878" y="461.9" width="54" height="103.1" rx="3" fill="#007466"/>
+    <text x="905" y="451.9" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">0.284 ms</text>
+    <text x="905" y="589" font-size="15" text-anchor="middle" fill="#446077">32,768</text>
+    <rect x="983" y="460" width="54" height="105" rx="3" fill="#007466"/>
+    <text x="1010" y="450" font-size="15" text-anchor="middle" fill="#007466" font-weight="bold">0.290 ms</text>
+    <text x="1010" y="589" font-size="15" text-anchor="middle" fill="#446077">65,536</text>
+    <path d="M748 565h314" stroke="#cbdae2"/>
   </g>
 </svg>

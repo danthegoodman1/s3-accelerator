@@ -1,63 +1,87 @@
 # Benchmarks
 
-`crates/bench` runs a storage node and a gateway, each its own process, on one machine's NVMe drive, in front of an in-process stand-in for S3 that answers after 20 ms and never limits them. Every figure comes from outside the server: the clients' clocks, the bytes the stand-in sent, the kernel's counters of each process's CPU time and writes (`/proc/<pid>/stat`, `/proc/<pid>/io`), and the drive's reads (`/proc/diskstats`). The clients run on the same machine and share its CPU with the servers.
+We measured [warm EC2 reads](#warm-reads-on-ec2), [local hits](#local-time-to-first-byte) and [core operations](#bounded-planning-and-recovery) with release builds on December 13, 2026. The [archive](#earlier-benchmark-runs) includes the 192-member scale test.
+
+## Warm reads on EC2
+
+One storage node delivered **74.4 Gb/s of payload** on a 75 Gb/s link with 16 concurrent 256 MiB GETs. The first response bytes arrived in **3.919 ms at p99**. The node’s outbound bandwidth allowance counter rose during both the bulk and mixed runs. Even with 4 KiB reads alone, p99 exceeded 1 ms on this pair of hosts.
+
+![Warm reads on one storage node. With 16 connections, p99 was 1.767 ms for 4 KiB ranges alone and 2.575 ms alongside 256 MiB GETs.](docs/first-byte.svg)
+
+| Read | Connections | Responses | Rate | p50, ms | p99, ms | Under 1 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB range | 1 | 8,228 | 823/s | 1.207 | 1.647 | 21.72% |
+| 4 KiB range | 16 | 225,798 | 15,052/s | 1.079 | 1.767 | 39.49% |
+| 4–256 KiB object | 64 | 708,751 | 35,428/s | 1.751 | 2.863 | 4.63% |
+| 256 MiB object | 1 | 68 | 1.061 GiB/s | 1.471 | 2.548 | 1.47% |
+| 256 MiB object | 16 | 1,741 | 8.663 GiB/s | 1.839 | 3.919 | 4.65% |
+| 4 KiB range, mixed | 16 shared | 130,639 | 4,050/s | 1.223 | 2.575 | 28.44% |
+| 256 MiB object, mixed | 16 shared | 1,001 | 7.758 GiB/s | 1.311 | 2.655 | 21.98% |
+
+**Workload.** The [latency plan](loadtest/plans/latency.toml) reads 64 objects of 256 MiB and 20,000 objects with sizes distributed log-uniformly from 4 to 256 KiB. A range reads 4 KiB of a large object. The mixed step chooses between a range and a whole large object with weights of 128 to 1. The last two rows share 16 connections and delivered 66.8 Gb/s combined.
+
+**Timing.** Each connection sends its next request after checking the full response. The client times signing, the sidecar gateway and the node round trip through the first response bytes. The table excludes warmup. Each row comes from one complete measurement. With only 68 single-connection bulk reads, p99 is the slowest request.
+
+**Cache state.** All 1,076,226 timed responses passed byte verification. The timed steps had 100% block hits, zero S3 reads, zero first-use checksum checks and zero sectors read from the cache device. The two passes over large objects before timing still needed 527 S3 reads after the initial fills.
+
+**Setup.** The test used one `i4i.32xlarge` storage node and one `c6in.32xlarge` client running the gateway in the same zone in us-east-1. Both ran Linux 7.0.0-1021-aws with the default CPU idle policy. The node used a 64 GiB cache on striped local NVMe, 1 MiB blocks and a 1 GiB fill budget. The gateway used a 64 MiB read window. Both links used plaintext. [Reproduce the run](loadtest/README.md#measure-warm-reads) on a fresh cluster.
+
+## Local time to first byte
+
+The [local benchmark](crates/bench) runs a gateway, a storage node and the clients on one machine. Its S3 stand-in waits 20 ms per request. The clients time the first response bytes. The stand-in counts origin bytes and Linux reports drive reads in `/proc/diskstats`.
+
+Throughput, p50 and p99 are medians across nine runs. The last column gives the lowest and highest p99. A page-cache run reads the same 32 objects 32 times for 1,024 responses. A drive run drops the slab file from the page cache and reads 64 objects once each, so its p99 is the slowest response. Every row had zero origin traffic. Only the drive row read bytes from NVMe.
+
+| Read | Readers | Requests per run | GiB/s | p50, ms | p99, ms | Range of p99, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 KiB range | 1 | 1,000 | 1.50 | 0.03 | 0.05 | 0.04–0.06 |
+| 64 KiB range | 32 | 5,000 | 5.66 | 0.32 | 0.38 | 0.36–0.41 |
+| 64 MiB, page cache | 1 | 1,024 | 13.15 | 0.08 | 0.17 | 0.16–0.20 |
+| 64 MiB, page cache | 32 | 1,024 | 25.42 | 4.19 | 10.05 | 9.13–42.61 |
+| 64 MiB, drive | 32 | 64 | 5.51 | 0.43 | 3.39 | 0.82–4.60 |
+
+The local tests used an Intel Core Ultra 9 285 with 125 GiB RAM, a Micron MTFDKBA2T0TGD NVMe drive, Linux 7.0.0-38-generic and Rust 1.98.0. The processes shared eight logical CPUs and ran under a temporary user with enough quota for 256 KiB pipes.
 
 ```console
-cargo build --release -p s3-accelerator -p s3-accelerator-bench
-target/release/s3-accelerator-bench
-```
-
-With `--metadata on`, the node looks up the bucket's origin, and the gateway the client, in the reference metadata service rather than their configs.
-
-Both processes serve their admin listener. Between workloads, the benchmark waits until the node's metrics show no fills in progress and it has written nothing for half a second, so each workload starts after the last one's blocks are durable. `--scrape-ms MS` also scrapes each process's `/metrics` every `MS` milliseconds during the workloads.
-
-## Bounded planning and recovery
-
-The cold GET benchmark times the work between receiving the origin's response head and returning control to the server. With a 1 TiB object on a 192-member ring this took **300 ms before and 2.46 µs after**. The first decision now covers one batch. Subsequent batches run as the body arrives. This measurement excludes transport, payloads and disk I/O. The [EC2 tests](#time-to-first-byte-on-the-same-ec2-hosts) measure what a client sees.
-
-![Time spent in the core for six operations on a logarithmic time axis. The table below gives the values.](docs/core-scaling.svg)
-
-| Operation | Input sizes | Original, ms | Updated, ms |
-| --- | --- | --- | --- |
-| Cold GET, 192 equal owners | 1, 64, 1,024 GiB | 0.284, 18.8, 300 | 0.00322, 0.00247, 0.00246 |
-| Resume after 1 MiB, three owners | 1, 64, 1,024 GiB | 0.0110, 0.748, 16.3 | 0.00105, 0.00091, 0.00082 |
-| Distinct writes inside one window | 4k, 8k, 16k keys | 6.63, 28.2, 123 | 1.29, 3.23, 5.97 |
-| Rebuild a full index | 16,384, 32,768, 65,536 extents | 20.7, 77.2, 302 | 3.67, 7.35, 15.5 |
-| Rebuild with mixed sizes, one in eight occupied | Same extent counts | 4.98, 18.9, 78.3 | 0.704, 1.46, 3.59 |
-| First tick after fallback, 192 members | Same counts, one block per extent | 4.59, 9.21, 19.0 | 0.284, 0.285, 0.288 |
-
-To repeat, run the [scaling example](crates/server/examples/scaling.rs) on the new checkout. For the original revision `6acc08e`, copy [the version of the example before the first-part offer](https://github.com/danthegoodman1/s3-accelerator/blob/1deed74/crates/server/examples/scaling.rs) into the same path. Both versions measure the same operations. Each invocation reports the median of five fresh instances. The table takes the median of three invocations per build, alternating which runs first, on CPU 2 of an Intel Core Ultra 9 285 with Rust 1.98.0.
-
-```console
-taskset -c 2 cargo run --release --locked -p s3-accelerator --example scaling
-cargo test -p s3-accelerator-core --test memory -- --nocapture
-cargo test --release -p s3-accelerator --test metrics health_probes_during_a_dense_restart -- --nocapture
-```
-
-- **Read planning.** At both 1 GiB and 1 TiB the allocation test counted 11,756 heap bytes with one owner, 11,720 with three owners and 9,156 on resume with three owners. These counts exclude payloads and socket buffers. A stalled 1 GiB read requested exactly 64 MiB. A cold GET can stream through a smaller window. A server test read just over 2 MiB twice with a 12 KiB window and one origin GET.
-- **Recovery.** The example includes index and free-list construction. In a separate process test with 65,536 records, the median slowest pair of HTTP probes to `/healthz` and `/readyz` fell from 322 to 6.15 ms across three restarts. The probes completed 2 and 14 pairs respectively during recovery. Replay builds free lists once on the startup worker. The API is now `Store::replay`, then `Replay::restore` for each record and `Replay::finish` to obtain the usable store.
-- **Resize.** The benchmark jumps over the whole fallback window. Each subsequent tick checks up to 1,024 blocks. A scan still has to visit the rest. If no known unowned block is available during an unfinished scan, admission can wait to preserve eviction priority.
-
-### Local time to first byte
-
-With the default benchmark there are only 32 responses in the page-cache row, so p99 is the slowest response. The following command repeats that same 2 GiB working set 32 times. It measures 1,024 complete 64 MiB reads per row with neither drive reads nor S3 traffic during the hot steps.
-
-```console
+cargo build --release --locked -p s3-accelerator -p s3-accelerator-bench
 taskset -c 0-7 target/release/s3-accelerator-bench --only hits --clients 32 --scale 0.25 --hit-passes 32
 ```
 
-On the same Intel host, the same driver ran nine paired rounds with the build order rotated. Each cell is the median of the nine runs for that build. We used a temporary user with an independent pipe quota so each pipe could grow to 256 KiB. Under a shared user that had reached its quota, the kernel supplied 8 KiB pipes and a single reader on the original build fell from about 12 to 3.2 GiB/s.
+The benchmark waits for fills to finish and writes to stop for half a second between workloads. Omit `--only hits` to include the other workloads. Use `--metadata on` for the reference metadata service or `--scrape-ms MS` to scrape each process during a run.
 
-| Workload | Original `6acc08e` p50 / p99, ms | Updated `1deed74` p50 / p99, ms | Original GiB/s | Updated GiB/s |
-| --- | ---: | ---: | ---: | ---: |
-| 64 MiB, 32 readers, page cache | 5.17 / 40.02 | 4.24 / 27.51 | 25.80 | 25.43 |
-| 64 MiB, one reader, page cache | 0.12 / 0.24 | 0.08 / 0.18 | 13.11 | 13.09 |
-| 64 MiB, 32 readers, drive | 0.36 / 1.22 | 0.41 / 3.38 | 5.54 | 5.60 |
-| 64 KiB range, 32 readers | 0.32 / 0.45 | 0.31 / 0.41 | 5.66 | 5.74 |
+## Bounded planning and recovery
 
-With 32 readers, the median hot p99 improved while median throughput fell 1.4%. The p99 for those hot reads ranged from 11.38 to 44.70 ms on the original and 10.50 to 40.56 ms on the update. Both the median and p99 for drive reads were worse on the update. There are just 64 drive reads per pass, so p99 here is the slowest response. It ranged from 0.70 to 20.71 ms on the original and 0.90 to 7.01 ms on the update.
+The [scaling example](crates/server/examples/scaling.rs) times core operations on one CPU using synthetic response heads and slot records. For a cold GET, the example starts the clock when the origin head arrives and stops it when the first decision returns. Further batches run as the body arrives. This isolates planning from transport, payloads and disk I/O.
 
-In six earlier rounds against `cd20350`, sending the first 8 KiB from the event loop took the median hot p99 from 39.76 to 10.29 ms at 32 readers. Throughput fell from 25.74 to 25.34 GiB/s. Different initial send sizes, yielding the relay after every 4 MiB and merging adjacent file sends did not reliably improve both metrics. The [external trace test](crates/server/tests/zero_copy.rs) checks which thread called `sendfile` for each byte, then repeats the read after dropping those pages.
+![Time per operation for three input sizes, with separate scales for the six operations. Exact values follow.](docs/core-scaling.svg)
+
+| Operation | Inputs, in order | Median times, in order |
+| --- | --- | --- |
+| Start a cold GET, 192 members | 1, 64, 1,024 GiB | 3.36, 2.38, 2.22 µs |
+| Resume after 1 MiB, three members | 1, 64, 1,024 GiB | 0.973, 0.874, 0.838 µs |
+| Record distinct writes in one window | 4,000, 8,000, 16,000 keys | 1.46, 2.93, 5.72 ms |
+| Rebuild a full index | 16,384, 32,768, 65,536 extents | 3.53, 7.35, 15.33 ms |
+| Rebuild with mixed sizes, one in eight occupied | 16,384, 32,768, 65,536 extents | 0.704, 1.456, 3.532 ms |
+| First tick after fallback, 192 members | 16,384, 32,768, 65,536 blocks | 0.283, 0.284, 0.290 ms |
+
+- **Read planning.** At both 1 GiB and 1 TiB the [allocation test](crates/core/tests/memory.rs) counted 11,756 heap bytes with one member, 11,720 with three and 9,156 on resume with three. A stalled 1 GiB download requested exactly 64 MiB, including the part being forwarded. Each node has a separate fill budget, 256 MiB by default.
+- **Recovery.** The benchmark includes index and free-list construction. A separate [process test](crates/server/tests/metrics.rs) served 13–14 pairs of HTTP probes to `/healthz` and `/readyz` while recovering 65,536 records on the startup worker. Across three restarts the median of the slowest pairs was 6.10 ms.
+- **Resize.** The benchmark skips directly to fallback expiry. Each tick checks at most 1,024 blocks. The rest of the scan takes more ticks, and admission can wait to preserve eviction priority.
+
+The table takes the median of three invocations on the same local machine. Each invocation reports the median of five fresh instances per input.
+
+```console
+taskset -c 2 cargo run --release --locked -p s3-accelerator --example scaling
+cargo test --locked -p s3-accelerator-core --test memory -- --nocapture
+cargo test --release --locked -p s3-accelerator --test metrics health_probes_during_a_dense_restart -- --nocapture
+```
+
+## Earlier benchmark runs
+
+<details>
+<summary>Historical local workloads, profiles, storage layout and EC2 scale tests</summary>
+
+These runs used earlier revisions and different test machines. The sections below describe those runs and their limits.
 
 ## Results
 
@@ -373,7 +397,7 @@ With small bodies on the event loops, TLS keeps 95% of plaintext's request rate 
 | 64 connections: GiB/s; first byte p50, p99 | 115.21; 3.20 ms, 14 ms | 115.29; 1.72 ms, 13 ms |
 | 256 connections: GiB/s; first byte p50, p99 | 105.99; 3.52 ms, 24 ms (`ab-cluster`) | 107.82; 1.73 ms, 22 ms |
 
-First byte fell by a quarter to a half at every concurrency, with throughput unchanged. Small objects and 4 KiB ranges, a single part each, held: 1,392,850 small hits a second with p99 0.66 ms, and 4 KiB ranges at 1,843,060, 4,757,933 and 6,404,878 a second at 64, 256 and 1,024 connections. One connection's first byte stays above a small object's 0.64 ms, since the first part is 16 MiB and its node's answer races three others' bodies; the [two-node experiment](#time-to-first-byte-on-the-same-ec2-hosts) tests a separate first megabyte.
+First byte fell by a quarter to a half at every concurrency, with throughput unchanged. Small objects and 4 KiB ranges each needed only one part. Small hits reached 1,392,850 per second with p99 of 0.66 ms. The cluster served 1,843,060, 4,757,933 and 6,404,878 ranges per second at 64, 256 and 1,024 connections. With a single reader the first 16 MiB part competed with three other bodies.
 
 `docs/scale-test.png` draws `final`'s `hits-large-c64` and `ranges-4k-c64`: `loadtest/chart docs/scale-test.png "loadtest/runs/final:hits-large-c64:TITLE" "loadtest/runs/final:ranges-4k-c64:TITLE"`.
 
@@ -384,176 +408,11 @@ First byte fell by a quarter to a half at every concurrency, with throughput unc
 - **Data the page cache doesn't hold:** not measured at line rate. Two drives per m8idn.32xlarge node likely read below its network's rate.
 - **Instances on burst credits:** an i4i.4xlarge sends 25 Gb/s for about an hour, then 9.375 Gb/s.
 
-## Time to first byte on the same EC2 hosts
-
-The first comparison used the [smoke dataset](loadtest/plans/smoke.toml) and the timed steps in the [latency plan](loadtest/plans/latency.toml) on two i4i.2xlarge nodes, one 64 GiB cache on each, with one c6in.4xlarge client running its own gateway. All three hosts stayed in one availability zone in us-east-1. These runs use plaintext and full byte verification. The [scale chart](docs/scale-test.png) above covers a separate 192-member fleet. It cannot serve as a control for this experiment.
-
-**What counts as warm.** The first comparison on these same machines showed 1.047 ms versus 1.391 ms at p50 for 256 MiB hits. On the first start with the updated binary, the slot table had no slab identity. The upgraded node processes verified 16,384 existing blocks during that step, including warmup, against zero on the original. Both runs reported 100% block hits. The comparison confounds verification with serving hits.
-
-For a matched comparison we replayed every key before measuring, kept the same generator and changed the server binaries on the same machines. In two alternating pairs, the reviewed revision `6acc08e` and the bounded planner at `cf64147` delivered 2.622 and 2.610 GiB/s respectively, with pooled first-byte p50/p99 of 1.271/8.511 and 1.295/8.703 ms. The 0.344 ms median gap did not repeat. Each timed step had zero origin requests, checksum verifications and NVMe sectors read. The network allowance counters rose on both builds. This test cannot establish whether other instances were faster.
-
-**What the client measures.** The timer includes signing, the sidecar gateway and the node round trip through the first response bytes. The generator checks the entire body before reusing the connection. Object contents and the set of keys stay fixed. Each timed run draws a fresh request order. There are about 200 to 530 measured large responses per 16-connection pass and about 80 per single-connection pass. One slow request can move p99, especially with one connection.
-
-### First bytes on the wire
-
-For the client-facing comparison we used the reviewed revision and the server at `cd20350`. The latter sends up to 8 KiB of resident data before waking a worker for a long plaintext response. The gateway waits for the same validated response head. The node sends body bytes with the head.
-
-The nodes initially sent up to 12 Gb/s each. During the repeat of the original build the five-second samples dropped to about 4.7 Gb/s on both nodes. Small-hit throughput fell from 2.71 to 1.08 GiB/s. We excluded that transition from the matched comparison and ran both builds again on the same hosts. In the later pair, the bulk transfer steps ran at a lower rate. The mixed steps included another short burst after the low-bandwidth 4 KiB tests. The observed rates match the [AWS specifications for i4i.2xlarge](https://docs.aws.amazon.com/ec2/latest/instancetypes/so.html) of 12 Gb/s burst and 4.687 Gb/s baseline. The later burst is consistent with [network credits accumulating below baseline](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html). We did not measure the credit balance.
-
-![Time to first byte from p50 to p99 for 4 KiB reads, 4 KiB reads alongside bulk transfers, and 256 MiB reads. The tables give the measurements for both pairs of runs.](docs/first-byte.svg)
-
-In each table, the two mixed rows share 16 connections. Each connection drew either a 4 KiB range or a whole 256 MiB object with relative weights 128 and 1. Each class has its own histogram. The other rows ran separately. Every timed hit passed full byte verification with zero client errors, zero S3 reads, zero block verifications and zero NVMe sectors read.
-
-#### During the network burst
-
-| Read | Original p50 / p99, ms | Updated p50 / p99, ms | Original rate | Updated rate |
-| --- | ---: | ---: | ---: | ---: |
-| 256 MiB, 16 connections | 1.255 / 7.775 | 1.143 / 8.383 | 2.603 GiB/s | 2.594 GiB/s |
-| 256 MiB, one connection | 0.679 / 1.383 | 0.567 / 1.143 | 1.238 GiB/s | 1.233 GiB/s |
-| 4–256 KiB, 64 connections | 0.779 / 3.439 | 0.747 / 3.567 | 46,776/s | 46,741/s |
-| 4 KiB range, one connection | 0.246 / 0.329 | 0.233 / 0.325 | 3,899/s | 3,956/s |
-| 4 KiB range, 16 connections | 0.297 / 0.411 | 0.291 / 0.395 | 51,943/s | 53,289/s |
-| 256 MiB, mixed | 0.739 / 3.567 | 0.663 / 5.407 | 2.613 GiB/s | 2.572 GiB/s |
-| 4 KiB range, mixed | 0.591 / 4.383 | 0.579 / 4.255 | 1,236/s | 1,291/s |
-
-A second updated pass before the network rate changed measured 2.538 GiB/s and 1.303/7.999 ms p50/p99 on 256 MiB objects with 16 connections. For one connection it measured 1.298 GiB/s and 0.571/0.923 ms. The original run spanning the change measured 2.450 GiB/s and 1.263/8.703 ms with 16 connections. These results are kept separate from the pair above.
-
-#### After the bulk transfer rate dropped
-
-| Read | Original p50 / p99, ms | Updated p50 / p99, ms | Original rate | Updated rate |
-| --- | ---: | ---: | ---: | ---: |
-| 256 MiB, 16 connections | 1.039 / 6.591 | 1.135 / 6.079 | 0.991 GiB/s | 0.978 GiB/s |
-| 256 MiB, one connection | 0.655 / 1.295 | 0.543 / 1.063 | 1.237 GiB/s | 1.224 GiB/s |
-| 4–256 KiB, 64 connections | 0.485 / 7.679 | 0.477 / 7.551 | 18,608/s | 18,655/s |
-| 4 KiB range, one connection | 0.250 / 0.337 | 0.246 / 0.297 | 3,767/s | 4,017/s |
-| 4 KiB range, 16 connections | 0.289 / 0.405 | 0.291 / 0.393 | 53,164/s | 53,182/s |
-| 256 MiB, mixed | 0.731 / 4.991 | 0.627 / 3.919 | 1.869 GiB/s | 1.884 GiB/s |
-| 4 KiB range, mixed | 0.599 / 4.255 | 0.531 / 3.711 | 951/s | 933/s |
-
-**What repeated.** For a single 256 MiB reader the updated median improved by 112 µs in both pairs. Its throughput was 0.4% and 1.1% lower. With 16 concurrent readers, p99 for 4 KiB hits was just under 0.4 ms on both updated passes. Mixing those requests with large downloads raised it to 3.71–4.26 ms, even with every block already in memory.
-
-**Where the results disagree.** At 16 connections the first pair improved median latency for large reads while p99 rose by 0.608 ms. In the later pair the median rose by 0.096 ms while p99 fell by 0.512 ms. The bulk-only throughput differences were 0.3% and 1.3% in favor of the original. An improvement in large-read p99 at saturation remains unproven.
-
-### Bare metal and a VM with the same network rating
-
-One `c6in.metal` client ran the gateway throughout. We directed it to one storage node at a time, either `i4i.32xlarge` (VM) or `i4i.metal` (metal). Each node had 128 logical CPUs, 1 TiB RAM, two Intel Xeon Platinum 8375C sockets, a 64 GiB cache on striped local NVMe and a [75 Gb/s network rating](https://docs.aws.amazon.com/ec2/latest/instancetypes/so.html). The hosts ran Linux 7.0.0-1021-aws in one zone. Each storage type had one physical host, so a difference can also reflect placement or the host itself.
-
-In the following tables **Original** is `6acc08e` and **Updated** is `1deed74`, before the [first range with metadata](#bulk-reads-and-queueing) experiment. We used the same client binary, keys and full verification. The VM ran the original build first. Metal ran the update first. Compared with the earlier two-node experiment, this test changed the hardware, number of nodes and step lengths. Compare builds within each row.
-
-The initial 1 GiB fill budget refused 8,444 large blocks on the VM and 9,293 on metal. After restart the first pass through those keys repopulated the doorkeeper. The first timed 256 MiB step on each host still made 659 and 601 S3 requests respectively. We excluded both steps and repeated just those measurements after two passes over the keys at four connections. The [latency plan](loadtest/plans/latency.toml) now does this before timing. All rows shown passed full verification with zero failures, S3 reads, additional checksum checks or cache disk reads.
-
-The bulk, single-reader bulk, small, single-reader range, concurrent range and mixed runs measured 30, 12, 10, 6, 12 and 22 seconds respectively after warmup. The mixed rows share the connection pool as in the earlier tables.
-
-![First-byte p99 on the VM and bare metal with the default CPU idle policy and a 10 µs limit. The tables give medians, p99 and rates, including the home prefix trial below.](docs/host-latency.svg)
-
-#### Default CPU idle settings
-
-| Storage and read | Original p50 / p99, ms | Updated p50 / p99, ms | Original rate | Updated rate |
-| --- | ---: | ---: | ---: | ---: |
-| VM, 256 MiB, 16 connections | 0.915 / 2.399 | 0.947 / 4.383 | 8.263 GiB/s | 8.608 GiB/s |
-| VM, 256 MiB, one connection | 0.635 / 1.959 | 1.079 / 1.783 | 0.657 GiB/s | 1.061 GiB/s |
-| VM, 4–256 KiB, 64 connections | 1.431 / 1.743 | 1.399 / 1.703 | 42,939/s | 43,844/s |
-| VM, 4 KiB range, one connection | 0.445 / 0.771 | 0.341 / 0.751 | 2,181/s | 2,789/s |
-| VM, 4 KiB range, 16 connections | 0.233 / 0.435 | 0.236 / 0.437 | 64,660/s | 64,526/s |
-| VM, 256 MiB, mixed | 0.509 / 2.175 | 0.379 / 2.159 | 8.442 GiB/s | 8.501 GiB/s |
-| VM, 4 KiB range, mixed | 0.307 / 1.783 | 0.337 / 1.983 | 4,593/s | 4,213/s |
-| Metal, 256 MiB, 16 connections | 0.755 / 3.023 | 1.175 / 5.823 | 8.371 GiB/s | 8.602 GiB/s |
-| Metal, 256 MiB, one connection | 0.975 / 1.687 | 0.967 / 1.751 | 0.646 GiB/s | 1.055 GiB/s |
-| Metal, 4–256 KiB, 64 connections | 2.095 / 2.543 | 1.431 / 1.735 | 29,886/s | 43,354/s |
-| Metal, 4 KiB range, one connection | 0.299 / 0.481 | 0.226 / 0.435 | 2,930/s | 3,743/s |
-| Metal, 4 KiB range, 16 connections | 0.243 / 0.361 | 0.237 / 0.417 | 61,385/s | 62,160/s |
-| Metal, 256 MiB, mixed | 0.523 / 2.143 | 0.351 / 1.703 | 8.508 GiB/s | 8.384 GiB/s |
-| Metal, 4 KiB range, mixed | 0.315 / 1.775 | 0.301 / 1.599 | 4,276/s | 4,068/s |
-
-#### Limiting CPU wake-up time
-
-All three hosts reported C6 enabled with a 170 µs exit latency. On each active pair of hosts the test runner held a [Linux CPU latency request](https://docs.kernel.org/admin-guide/pm/cpuidle.html) of 10 µs while the test ran. It released the request by closing the descriptor at the end of each pass. The server leaves the host power policy alone. We reversed the build order on each host for these runs and omitted the small-object step.
-
-| Storage and read | Original p50 / p99, ms | Updated p50 / p99, ms | Original rate | Updated rate |
-| --- | ---: | ---: | ---: | ---: |
-| VM, 256 MiB, 16 connections | 0.567 / 3.167 | 0.847 / 7.647 | 8.210 GiB/s | 8.619 GiB/s |
-| VM, 256 MiB, one connection | 0.619 / 1.011 | 0.519 / 1.271 | 0.639 GiB/s | 1.064 GiB/s |
-| VM, 4 KiB range, one connection | 0.135 / 0.251 | 0.131 / 0.242 | 6,895/s | 7,074/s |
-| VM, 4 KiB range, 16 connections | 0.194 / 0.293 | 0.186 / 0.283 | 78,879/s | 81,722/s |
-| VM, 256 MiB, mixed | 0.319 / 2.023 | 0.329 / 2.287 | 8.429 GiB/s | 8.609 GiB/s |
-| VM, 4 KiB range, mixed | 0.240 / 1.903 | 0.269 / 2.447 | 4,247/s | 4,560/s |
-| Metal, 256 MiB, 16 connections | 0.731 / 2.735 | 0.975 / 4.287 | 8.476 GiB/s | 8.608 GiB/s |
-| Metal, 256 MiB, one connection | 0.639 / 1.351 | 0.619 / 2.495 | 0.656 GiB/s | 0.965 GiB/s |
-| Metal, 4 KiB range, one connection | 0.473 / 0.623 | 0.447 / 0.551 | 2,107/s | 2,319/s |
-| Metal, 4 KiB range, 16 connections | 0.250 / 0.411 | 0.241 / 0.361 | 58,505/s | 61,500/s |
-| Metal, 256 MiB, mixed | 0.385 / 2.175 | 0.419 / 1.895 | 8.451 GiB/s | 8.576 GiB/s |
-| Metal, 4 KiB range, mixed | 0.301 / 1.943 | 0.345 / 1.799 | 4,394/s | 4,202/s |
-
-The updated server reached **0.283 ms p99 at 81,722 reads/s on the VM** and **0.361 ms at 61,500 reads/s on metal** for concurrent 4 KiB reads with the idle limit. Adding bulk traffic raised those figures to 2.447 and 1.799 ms. The idle limit helped the isolated 4 KiB workload on this build. It had inconsistent effects with one reader and during bulk transfers. Each combination ran once. The placement of the processes and their interrupts could change on restart.
-
-#### Bulk reads and queueing
-
-The updated build improved 256 MiB throughput with one reader on both hosts. With 16 readers the original already sent more than 8 GiB/s. At the default CPU settings, the update raised throughput by 4.2% on the VM and 2.8% on metal. **First-byte p99 rose by 83% and 93%**. The outbound bandwidth allowance counters increased on both hosts for each build. The regression also appeared on metal with the idle limit. Host differences alone cannot account for it.
-
-On a single-node ring, the original home could serve a known 256 MiB body in one exchange when the gateway lacked metadata. The new bound makes it return metadata first. The gateway can then overlap two 32 MiB ranges. Both revisions already split requests when the gateway had the metadata. During the timed step and its warmup, the ratio of node reads to gateway GETs rose from 4.0 to 8.6 on the VM and from 3.9 to 8.6 on metal.
-
-We tried two alternatives on the single-member ring with default CPU settings. **One range** asks for one 64 MiB range at a time. **Home prefix** returns the first 32 MiB of a known whole-object GET with the metadata, then plans subsequent ranges as usual. Each trial uses matching gateway and storage binaries. We kept the home prefix. Its measurements below come from the prototype, before wire negotiation. The committed server also checks that the gateway explicitly offered room for this range. An older gateway gets the metadata-only response.
-
-| Storage and trial | 16 readers p50 / p99, ms | GiB/s | One reader p50 / p99, ms | GiB/s | Mixed p99, 4 KiB / 256 MiB, ms | Mixed bulk GiB/s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| VM, original | 0.915 / 2.399 | 8.263 | 0.635 / 1.959 | 0.657 | 1.783 / 2.175 | 8.442 |
-| VM, updated | 0.947 / 4.383 | 8.608 | 1.079 / 1.783 | 1.061 | 1.983 / 2.159 | 8.501 |
-| VM, one range | 0.719 / 6.079 | 7.328 | 0.631 / 1.215 | 0.576 | 1.375 / 1.711 | 7.712 |
-| VM, home prefix | 0.815 / 2.639 | 8.612 | 0.891 / 1.991 | 1.053 | 1.855 / 2.095 | 8.435 |
-| Metal, original | 0.755 / 3.023 | 8.371 | 0.975 / 1.687 | 0.646 | 1.775 / 2.143 | 8.508 |
-| Metal, updated | 1.175 / 5.823 | 8.602 | 0.967 / 1.751 | 1.055 | 1.599 / 1.703 | 8.384 |
-| Metal, one range | 0.639 / 5.631 | 7.613 | 0.995 / 1.663 | 0.576 | 0.823 / 0.963 | 7.200 |
-| Metal, home prefix | 0.987 / 2.431 | 8.615 | 0.771 / 1.967 | 1.033 | 1.671 / 1.927 | 8.466 |
-
-One range improved mixed 4 KiB p99 on both machines. It cut throughput below the original for both one and 16 readers, and its 16-reader bulk p99 was still higher than the original.
-
-The home prefix reduced bulk p99 on both hosts at essentially the same throughput as the updated build. Each 256 MiB GET required eight node reads on both hosts. Compared with the original build, p99 at 16 readers improved on metal but was still 0.240 ms higher on the VM. The single-reader tests completed only 28–52 measured requests each, so their p99 is the slowest request. The server validates the range against the offer and the returned metadata. It retries a short response as a range, preserving the cursor for later bytes.
-
-**How close to line rate?** On metal, the home prefix delivered 74.0 Gb/s of payload for bulk GETs alone on a 75 Gb/s link. At nearly the same rate, first-byte p99 fell from 5.823 ms to 2.431 ms. Saving a round trip helped even at saturation.
-
-**When did both classes meet 1 ms p99?** In the mixed metal step, one range delivered 62.0 Gb/s of combined payload. The first byte arrived in under 1 ms for 79,570 of 79,986 short reads (99.48%) and 639 of 643 large GETs (99.38%). With the home prefix, combined throughput reached 72.9 Gb/s and those shares fell to 92.76% and 89.15%. The NIC's `bw_out_allowance_exceeded` counter was flat in the first case and rose in the second. These two runs changed both scheduling and throughput. They do not establish a safe bandwidth cap. Even at 65.4 Gb/s, the bulk-only one-range trial had 5.631 ms p99.
-
-#### Same offered load
-
-For the original and updated builds, before the home prefix change, we scheduled 30 whole 256 MiB GETs per second (7.5 GiB/s) with up to 16 requests in flight. The VM ran the update first. Metal ran the original first. Each step measured 900 scheduled GETs after six seconds of warmup. Latency starts when the request was due, so it includes any delay in the generator, including timer rounding. Compare the builds within each row. The closed-loop results above start timing at dispatch. Reported throughput includes time to finish the last outstanding requests.
-
-| Storage and read | Original p50 / p99, ms | Updated p50 / p99, ms | Original rate | Updated rate |
-| --- | ---: | ---: | ---: | ---: |
-| VM, 256 MiB, 16 connections | 1.623 / 176.127 | 1.351 / 3.919 | 7.348 GiB/s | 7.423 GiB/s |
-| Metal, 256 MiB, 16 connections | 1.543 / 432.127 | 1.311 / 2.159 | 7.399 GiB/s | 7.415 GiB/s |
-
-All 900 requests per build and host returned HTTP 200 and passed full verification.
-
-The original metal run completed just five of the first 30 measured requests by the end of the first second. With 16 connections, at least nine requests were still waiting to start. The update completed 20 in that second. On the VM, the two builds finished 13 and 19 requests respectively in the first second. The p99 time to finish the full response, measured from the scheduled start, fell from 1,245 to 475 ms on metal and from 1,221 to 453 ms on the VM. The generator adds start delay to latency before recording the histogram, so we cannot subtract that delay from the reported p99. Each build ran once per host at this rate.
-
-**What to expect.** Both hosts showed shorter queues at the same offered load and higher first-byte p99 at the limit of what 16 connections could transfer. The same-host comparisons rule out host variation as the sole explanation for that regression. Preserving first-byte p99 at saturation remains open.
-
-### What helped time to first byte
-
-The [SILK paper](https://www.usenix.org/conference/atc19/presentation/balmau) schedules flushes and compactions by urgency and gives background work spare bandwidth when load is low. In this workload, a short read competes with the rest of another reader’s response on the wire. The warmed workload had no disk reads. Queueing still appeared on the sending nodes. One TCP socket showed a 0.215 ms minimum round trip and 4.45 ms smoothed under load.
-
-We tried several ways to give the first bytes priority. These are exploratory, single-pass results on the two-node fleet. The large-read rows have 16 connections. The right column checks what happens to one reader.
-
-| Trial | p50 / p99, ms | GiB/s | One reader, GiB/s |
-| --- | ---: | ---: | ---: |
-| First block as a separate request, then open the window | 1.215 / 8.447 | 2.636 | 1.268 |
-| Linux BBR on the storage nodes | 1.183 / 5.215 | 2.574 | 1.257 |
-| Share a 1,515 MB/s send budget per node | 1.119 / 7.711 | 2.567 | 1.252 |
-| Share 1,376 MiB/s per node with 100 µs of slack | 0.687 / 4.095 | 2.506 | 1.070 |
-| Cached prefix with Linux Vegas | 1.151 / 5.023 | 2.603 | 0.685 |
-| Cached prefix with Linux NV | 1.103 / 5.375 | 2.574 | 0.702 |
-
-The separate first request saved little at p99 and could split a cold range fill. The fixed budget held back a lone reader. Vegas and NV cut the large-read tail in shorter 38-second trials but nearly halved a single reader's throughput. None of these experiments changed the defaults. The server sends the first resident bytes before handing a long plaintext send to a worker. It retains the same range requests, checks the same response head and uses the kernel for both parts. This saves a worker wake-up on the critical path. It cannot move a new response ahead of bytes already queued in the network.
-
-An extra pass turned off adaptive receive moderation and set the receive delay to zero on all three test hosts. The normal runs used adaptive receive moderation with 20 µs configured. The change reduced bulk p99 to 5.28 ms and mixed 4 KiB p99 to 3.42 ms. It cost throughput, particularly with one reader. The repository leaves these host settings alone.
-
-### Real S3 and recovery
-
-A separate smoke run at `cf64147` verified 40,000 small fills, 128 large fills, 60,376 range reads, 7,792 writes and 5,809 requests across a storage process crash and restart. All 114,105 completed without client errors. This exercise used a fresh S3 prefix and preceded the final eviction priority check and cached-prefix change. The local suite covers those changes separately.
-
 ## Limits
 
 - **Fills.** A node fills at 3.4 to 4.4 GiB/s, with S3's bodies received on worker threads. The drive's writes trail S3's bodies, so under 32 clients' sustained first reads a 4 GiB fill budget still fills up, and the rest streams from S3 without admission, as the fill budget intends.
 - **Fill budget.** The gateway's `read_ahead` limit includes the part it forwards (64 MiB by default). Each node has a separate 256 MiB fill budget. Rounding to whole blocks, shared fills and writes still waiting on durability affect how many misses the budget admits.
 - **Slow drive syncs.** The drive takes seconds to sync after heavy writes. A journal thread writes slot records and metadata entries (7I), and readers take a block once its bytes reach the slab file, before the sync (7J), so neither the event loop nor a block's readers wait on a sync. Before them, about a third of scan runs read the hot set at 0.7 to 0.9 GiB/s; in six runs since, it held 2.1 to 4.7 GiB/s.
 - **TLS.** Kernel TLS served hits at 7.9 to 8.1 GiB/s against 20.9 to 21.9 in plaintext. The node encrypts toward the gateway, and the gateway decrypts and encrypts again toward the client: 0.66 to 0.71 and 1.22 to 1.25 CPU seconds per GiB. Userspace TLS served 0.9 GiB/s.
+
+</details>
