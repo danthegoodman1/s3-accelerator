@@ -73,3 +73,43 @@ connections = 64
 verify = "full"
 [[steps.reads]]
 set = "small"
+
+# Compare the unloaded round trip to 4 KiB reads under load. Use a
+# closed loop because the rate generator's timer rounds to milliseconds.
+[[steps]]
+name = "point-one"
+target = "cache"
+duration = "12s"
+warmup = "2s"
+connections = 1
+verify = "full"
+[[steps.reads]]
+set = "large"
+range = { size = "4KiB" }
+
+[[steps]]
+name = "point-busy"
+target = "cache"
+duration = "20s"
+warmup = "5s"
+connections = 16
+verify = "full"
+[[steps.reads]]
+set = "large"
+range = { size = "4KiB" }
+
+# Record separate histograms for bulk transfers and short requests
+# on the same pool of connections, with both drawing from the same keys.
+[[steps]]
+name = "mixed"
+target = "cache"
+duration = "40s"
+warmup = "8s"
+connections = 16
+verify = "full"
+[[steps.reads]]
+set = "large"
+[[steps.reads]]
+set = "large"
+range = { size = "4KiB" }
+weight = 128
