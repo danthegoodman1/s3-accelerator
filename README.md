@@ -30,9 +30,11 @@ Clients keep their S3 SDKs and point them at the cache. S3 stays the source of t
 
 ## Performance
 
-One EC2 storage node served **74.4 Gb/s** of warm 256 MiB objects on a 75 Gb/s link. With 16 concurrent reads, time to first byte was **1.839 ms at p50 and 3.919 ms at p99**. On the same hosts, 4 KiB ranges reached 15,052 reads/s with 1.767 ms p99. Sharing the connections with large downloads raised range p99 to 2.575 ms.
+One EC2 storage node served **74.4 Gb/s** of warm 256 MiB objects on a 75 Gb/s link. With 16 concurrent reads, time to first byte was **1.839 ms at p50 and 3.919 ms at p99**. With default CPU idle settings, 4 KiB ranges reached 15,052 reads/s with 1.767 ms p99. Sharing the connections with large downloads raised range p99 to 2.575 ms.
 
 ![First-byte latency and throughput for short ranges, whole objects and a mixed workload on EC2](docs/first-byte.svg)
+
+With a [10 µs CPU idle latency request](BENCHMARKS.md#cpu-idle-latency) on both hosts, 16 connections served **42,446 reads/s at 0.451 ms p99** for 4 KiB ranges. With large downloads sharing the connections, range p99 was 2.431 ms.
 
 See the [EC2 results and setup](BENCHMARKS.md#warm-reads-on-ec2), [local hits](BENCHMARKS.md#local-time-to-first-byte) and [core planning and recovery costs](BENCHMARKS.md#bounded-planning-and-recovery). The EC2 measurements cover one pair of hosts with plaintext connections. Host placement and network load can change latency.
 

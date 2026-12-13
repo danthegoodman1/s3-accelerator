@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 552" width="1100" height="552" role="img" aria-labelledby="title desc">
-  <title id="title">Time to first byte on warm EC2 reads</title>
+  <title id="title">Time to first byte with default CPU idle settings</title>
   <desc id="desc">With 16 connections, 4 KiB ranges have a p99 of 1.767 ms alone and 2.575 ms during 256 MiB transfers. Bulk reads deliver 74.4 Gb/s at 3.919 ms p99.</desc>
   <rect width="1100" height="552" rx="16" fill="#f6f9fb"/>
   <g font-family="DejaVu Sans, sans-serif" fill="#122e44">
-    <text x="30" y="43" font-size="26" font-weight="bold">Time to first byte on warm EC2 reads</text>
+    <text x="30" y="43" font-size="26" font-weight="bold">Time to first byte with default CPU idle settings</text>
     <text x="30" y="74" font-size="17" fill="#446077">One i4i.32xlarge storage node and one c6in.32xlarge client running the gateway. Times in milliseconds.</text>
     <path d="M30 123H1070" stroke="#cbdae2"/>
     <path d="M30 229H1070" stroke="#cbdae2"/>

@@ -4,7 +4,7 @@ We measured [warm EC2 reads](#warm-reads-on-ec2), [local hits](#local-time-to-fi
 
 ## Warm reads on EC2
 
-One storage node delivered **74.4 Gb/s of payload** on a 75 Gb/s link with 16 concurrent 256 MiB GETs. The first response bytes arrived in **3.919 ms at p99**. The node’s outbound bandwidth allowance counter rose during both the bulk and mixed runs. Even with 4 KiB reads alone, p99 exceeded 1 ms on this pair of hosts.
+One storage node delivered **74.4 Gb/s of payload** on a 75 Gb/s link with 16 concurrent 256 MiB GETs. The first response bytes arrived in **3.919 ms at p99**. The node’s outbound bandwidth allowance counter rose during both the bulk and mixed runs. With the default host settings, 4 KiB reads alone took 1.767 ms at p99 with 16 connections. The [CPU idle latency test](#cpu-idle-latency) used the same hosts and server binary.
 
 ![Warm reads on one storage node. With 16 connections, p99 was 1.767 ms for 4 KiB ranges alone and 2.575 ms alongside 256 MiB GETs.](docs/first-byte.svg)
 
@@ -20,11 +20,27 @@ One storage node delivered **74.4 Gb/s of payload** on a 75 Gb/s link with 16 co
 
 **Workload.** The [latency plan](loadtest/plans/latency.toml) reads 64 objects of 256 MiB and 20,000 objects with sizes distributed log-uniformly from 4 to 256 KiB. A range reads 4 KiB of a large object. The mixed step chooses between a range and a whole large object with weights of 128 to 1. The last two rows share 16 connections and delivered 66.8 Gb/s combined.
 
-**Timing.** Each connection sends its next request after checking the full response. The client times signing, the sidecar gateway and the node round trip through the first response bytes. The table excludes warmup. Each row comes from one complete measurement. With only 68 single-connection bulk reads, p99 is the slowest request.
+**Timing.** Each connection sends its next request after checking the full response. The client times signing, the sidecar gateway and the node round trip through the first response bytes. The table excludes warmup. Each step ran once to completion. With only 68 single-connection bulk reads, p99 is the slowest request.
 
 **Cache state.** All 1,076,226 timed responses passed byte verification. The timed steps had 100% block hits, zero S3 reads, zero first-use checksum checks and zero sectors read from the cache device. The two passes over large objects before timing still needed 527 S3 reads after the initial fills.
 
 **Setup.** The test used one `i4i.32xlarge` storage node and one `c6in.32xlarge` client running the gateway in the same zone in us-east-1. Both ran Linux 7.0.0-1021-aws with the default CPU idle policy. The node used a 64 GiB cache on striped local NVMe, 1 MiB blocks and a 1 GiB fill budget. The gateway used a 64 MiB read window. Both links used plaintext. [Reproduce the run](loadtest/README.md#measure-warm-reads) on a fresh cluster.
+
+**Repeat after restart.** With the same host settings and another warmup, small objects reached 40,086 requests/s at 2.639 ms p99. The 4 KiB ranges measured 821/s at 1.647 ms p99 for one connection and 14,707/s at 1.799 ms p99 for 16. These repeats are separate from the full run above.
+
+### CPU idle latency
+
+On the same two hosts, the same release served **42,446 reads/s at 0.451 ms p99** for 4 KiB ranges when both hosts requested a 10 µs CPU idle exit latency limit. Mixing those reads with 256 MiB downloads put range p99 at **2.431 ms** with 74.0 Gb/s of combined payload. Bulk reads alone delivered 74.2 Gb/s.
+
+| Read | Connections | Responses | Rate | p50, ms | p99, ms | Under 1 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB range | 1 | 18,507 | 1,851/s | 0.539 | 0.647 | 99.98% |
+| 4 KiB range | 16 | 636,703 | 42,446/s | 0.371 | 0.451 | 99.99% |
+| 256 MiB object | 16 | 1,739 | 8.642 GiB/s | 0.807 | 2.639 | 62.74% |
+| 4 KiB range, mixed | 16 shared | 146,246 | 4,533/s | 0.511 | 2.431 | 87.77% |
+| 256 MiB object, mixed | 16 shared | 1,109 | 8.593 GiB/s | 0.579 | 2.399 | 85.93% |
+
+The test runner held a [Linux CPU latency request](https://docs.kernel.org/admin-guide/pm/cpuidle.html#power-management-quality-of-service-for-cpus) on each host. It wrote 10 as a signed 32-bit binary integer to `/dev/cpu_dma_latency`, kept both descriptors open through the measured steps and closed them afterward. This host-wide setting can restrict power saving. The server leaves it alone. We ran these steps once on the warmed cache, with full verification and no S3 reads, disk reads or first-use checks.
 
 ## Local time to first byte
 
