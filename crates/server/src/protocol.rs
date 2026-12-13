@@ -453,10 +453,12 @@ pub fn decode_request(
 /// A node's answer, stamped with its `versions`: its ring's and that of
 /// the nodes its membership holds down.
 pub fn encode_answer(answer: &NodeAnswer, versions: Versions) -> (u16, Vec<(String, String)>) {
-    let mut headers = vec![
-        (RING.to_string(), format!("{:016x}", versions.ring)),
-        (DOWN.to_string(), format!("{:016x}", versions.down)),
-    ];
+    let mut headers = vec![(RING.to_string(), format!("{:016x}", versions.ring))];
+    // Both generations of the decoder use zero for an absent down set.
+    // Keep the common response compact even with a route revision.
+    if versions.down != 0 {
+        headers.push((DOWN.to_string(), format!("{:016x}", versions.down)));
+    }
     if let Some(routes) = versions.routes {
         headers.push((ROUTES.into(), format!("{routes:016x}")));
     }
@@ -981,6 +983,10 @@ mod tests {
             };
             let (status, headers) = encode_answer(&answer, stamp);
             assert_eq!(versions(&headers), Some(stamp));
+            let healthy = Versions { down: 0, ..stamp };
+            let (_, compact) = encode_answer(&answer, healthy);
+            assert!(header(&compact, DOWN).is_none());
+            assert_eq!(versions(&compact), Some(healthy));
             if matches!(answer, NodeAnswer::Ring { .. }) {
                 let mut legacy = headers.clone();
                 legacy.retain(|(name, _)| name != RUNS && name != ROUTES);
