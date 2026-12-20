@@ -6,7 +6,7 @@ We measured [warm EC2 reads](#warm-reads-on-ec2), [local hits](#local-time-to-fi
 
 On December 20, 2026, one local storage node and one gateway served a cache-only bucket without an origin. The benchmark ran them as separate processes, with the client on the same host. All three shared CPUs 0–7 of an Intel Core Ultra 9 285 with 125 GiB of RAM, a Micron MTFDKBA2T0TGD-2BK15ABLT NVMe drive and Linux 7.0.0-48-generic. Connections used plaintext on loopback. Each request used SigV4 with `UNSIGNED-PAYLOAD`. The node still computed SHA-256 and CRC32 for each PUT.
 
-Each row shows the median across five release runs, with the full throughput range. Time starts when the client sends the request and ends at the first response byte. For a PUT that includes the upload and atomic publication. The node does not sync each PUT to stable storage.
+Each row shows the median across five initial release runs, with the full throughput range. Time starts when the client sends the request and ends at the first response byte. For a PUT that includes the upload and atomic publication. The node does not sync each PUT to stable storage.
 
 | Operation | Clients | Requests per run | GiB/s | Min–max GiB/s | p50, ms | p99, ms |
 |---|---:|---:|---:|---:|---:|---:|
@@ -18,6 +18,8 @@ Each row shows the median across five release runs, with the full throughput ran
 | GET 64 KiB range | 1 | 1,000 | 0.19 | 0.11–0.42 | 0.22 | 1.02 |
 
 The benchmark writes 4 GiB of distinct objects, reads all 64 back, then repeatedly reads 32 of them. Before the drive test it syncs each file and requests page eviction with `POSIX_FADV_DONTNEED`. The kernel reported a median 3.99 GiB of drive reads for 4 GiB served. The client checks lengths and samples body bytes. The benchmark fails if the S3 stand-in receives a single request.
+
+After batching evictions, we repeated the same test three times on `afaef44`. Median throughput in GiB/s was **5.13 for PUTs** (5.10–5.16), **29.13 for warm GETs** (28.52–29.38) and **6.09 for NVMe reads** (6.00–6.25). The README quotes this repeat.
 
 To reproduce one run, use an empty benchmark directory on the drive being tested. The benchmark recreates its workload subdirectory.
 
@@ -88,6 +90,31 @@ To reproduce, use the release build above. Pass `--server PATH` to select a diff
 taskset -c 0-7 target/release/s3-accelerator-bench --dir target/bench --only mixed --clients 4 --scale 1
 taskset -c 0-7 target/release/s3-accelerator-bench --dir target/bench --only mixed --clients 32 --scale 1
 ```
+
+### S3-only checks after batching
+
+We ran the standard `--only hits --clients 32 --scale 0.125 --hit-passes 32` workload in four alternating pairs with no cache-only configuration. Each build filled 2 GiB from the local S3 stand-in and served 1,024 warm reads of 64 MiB per run. The table shows median throughput in GiB/s on the same eight CPUs.
+
+| Workload | Main (`d08b2e5`) | Updated (`afaef44`) |
+|---|---:|---:|
+| First reads including fills | 3.12 | 3.11 |
+| Page cache, 32 clients | 25.72 | 25.61 |
+| Drive, 32 clients | 5.71 | 5.60 |
+| 64 KiB ranges, 32 clients | 5.02 | 5.02 |
+| 64 KiB ranges, 1 client | 1.03 | 0.94 |
+
+The single-client range test lasts only about 60 ms. In six more pairs we used a diagnostic client that read 50,000 ranges per client count from the warm 2 GiB set. At one client, both builds delivered 1.57 GiB/s with 0.06 ms p99. At 32 clients, throughput went from 6.98 to 7.01 GiB/s and p99 from 0.70 to 0.75 ms.
+
+Cold fills varied more. During setup for those six pairs, median fill throughput was 3.07 GiB/s on main and 2.13 GiB/s on the updated build. To isolate this phase, we shortened the benchmark to the initial 32 fills and one reread of each object, restarting with an empty cache each time.
+
+| First reads including fills | Main, median (range) GiB/s | Updated, median (range) GiB/s |
+|---|---:|---:|
+| 26 back-to-back pairs | 2.64 (1.99–3.25) | 2.36 (1.99–3.30) |
+| 6 pairs with six seconds before each run | 3.03 (2.41–3.36) | 3.10 (2.02–3.31) |
+
+We alternated build order in the first ten pairs, then randomized it with each build going first equally often. During the back-to-back runs, sampling Linux thread wait channels found storage workers in `rq_qos_wait` on both builds. The median wait from the end of the client transfer until the benchmark observed completed fills and half a second without writes rose from 0.61 to 1.01 seconds. Preparing the descriptor table in S3-only processes in a separate experiment did not close the gap.
+
+Finally, in four alternating pairs we left the node and gateway running for four rounds of 32 new 64 MiB objects, waiting for fills to settle between rounds. The first round measured 3.13 GiB/s on main and 2.42 GiB/s on the updated build. Across the 12 later rounds per build, median throughput was 3.21 GiB/s on main and 3.39 GiB/s on the updated build. Every round fetched 2 GiB from the stand-in. The cause of the slower empty-cache results remains uncertain. Deployments that frequently start with an empty cache should check fill throughput on their own storage.
 
 ### AWS S3 control
 

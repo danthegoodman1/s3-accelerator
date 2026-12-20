@@ -39,7 +39,9 @@ With a [10 µs CPU idle latency request](BENCHMARKS.md#cpu-idle-latency) on both
 
 See the [EC2 results and setup](BENCHMARKS.md#warm-reads-on-ec2), [local hits](BENCHMARKS.md#local-time-to-first-byte) and [core planning and recovery costs](BENCHMARKS.md#bounded-planning-and-recovery). The EC2 measurements cover one pair of hosts with plaintext connections. Host placement and network load can change latency.
 
-On one local machine, [cache-only buckets](BENCHMARKS.md#cache-only-buckets) accepted **5.06 GiB/s of PUTs** and served **28.87 GiB/s from the page cache** or **5.69 GiB/s from NVMe**. These are medians of five loopback runs with 32 clients and 64 MiB objects. Each run uploaded 4 GiB. A PUT acknowledges publication without waiting for a disk sync.
+On one local machine, [cache-only buckets](BENCHMARKS.md#cache-only-buckets) accepted **5.13 GiB/s of PUTs** and served **29.13 GiB/s from the page cache** or **6.09 GiB/s from NVMe**. These are medians of three loopback runs with 32 clients and 64 MiB objects. Each run uploaded 4 GiB. A PUT acknowledges publication without waiting for a disk sync.
+
+In the [S3-only checks](BENCHMARKS.md#s3-only-checks-after-batching), median warm throughput changed by less than 1%. Repeated starts with an empty cache showed about 10% lower median fill throughput. We saw no slowdown in later rounds on running servers or with six seconds between starts.
 
 <details>
 <summary>Earlier 192-member scale test against S3</summary>
