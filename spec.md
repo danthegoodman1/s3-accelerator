@@ -1,6 +1,6 @@
 # S3 Accelerator
 
-A distributed NVMe read cache in front of S3. S3 remains the source of truth, and cache nodes hold only disposable copies. The cluster can scale, restart and lose nodes without moving or recovering data. Writes pass through to S3.
+A distributed NVMe read cache in front of S3. S3 remains the source of truth, and cache nodes hold only disposable copies. The cluster can scale, restart and lose nodes without moving or recovering data. Writes to S3-backed buckets pass through to S3. Explicit cache-only buckets let applications populate disposable values directly, including on a cluster with no S3 origin.
 
 **Best fit:** compute in the same region reading immutable or version-addressed objects, such as ClickHouse parts, Parquet and Iceberg tables, ML datasets and checkpoints, and build artifacts.
 
@@ -143,9 +143,17 @@ The core decides what a node admits and evicts and which slot each block fills. 
 - **Gateway identity:** every request to a node carries the cluster's shared secret, which the node checks in constant time, and with `[cluster.tls]` each member also presents a certificate the cluster's CA signed. A node serves any member that holds the secret, so a compromised gateway reaches whatever the cluster's S3 credentials reach.
 - **SSE-C:** requests using customer-provided encryption keys bypass the cache, and uploads using them are never warmed.
 
+### Cache-only buckets
+
+- An explicit `[cache_only.buckets.<name>]` on gateways and storage nodes reserves that namespace for direct access. It takes precedence over a default origin. The node can run with just those buckets and no origin credentials. Missing, failed or unknown origins never enable this mode. The gateway checks the same signatures and grants as for S3. An unsupported operation gets 501 and never falls through to S3.
+- The gateway routes each request to the single rendezvous home of the bucket and key, regardless of object size. A cache-only request has its own cluster protocol kind. The home checks the bucket and ownership. A node failure can give 503 and a membership change can lose cached data. There is no replication or coordinated invalidation across partitions. Use versioned keys where returning older values after a partition would be incorrect.
+- A whole PUT with a known length streams to a private file. A successful PUT publishes a complete value with a quoted SHA-256 ETag. A failed or short upload publishes nothing. Concurrent PUTs take effect in publication order. A GET opens one version for its entire response, including during replacement, eviction and DELETE. GET and HEAD support ranges and single strong ETag conditions. A missing or expired value gives 404 NoSuchKey. DELETE removes a value and succeeds when absent. There is no bucket management, listing, multipart upload, copy, conditional write or automatic refill.
+- `[cache_only] capacity_bytes` separately caps published payload bytes per node. The least recently used whole objects leave first under pressure. `max_objects` (100,000 by default) also bounds the index. Uploads in progress have a separate budget of up to the same size. Oversized values get 413, and a busy staging area can give 503. Allow disk space for metadata, staging and files still open by readers. Per-bucket `ttl_ms`, when set, expires an object relative to publication, including time the node is down. Hits do not extend it.
+- The server stores each value with its metadata under `data_dir/cache-only`. The gateway sends one authenticated request to the home. The server streams uploads in batches of at most 1 MiB and verifies a supplied CRC32. Other checksum algorithms, encryption options and append offsets are unsupported. It writes metadata with a checksum after the body and publishes by rename. Recovery drops incomplete uploads and checks metadata and lengths. Concurrent readers share a SHA-256 check of a recovered file on its first body read, including a range. A checksum mismatch discards the file and answers a miss. HEAD and preconditions only require metadata. Reads use `sendfile` and `splice`. Restart recovery is best effort. A successful PUT promises no durability. The application must be able to regenerate every value.
+
 ### Origins
 
-Each bucket has an origin: an S3-compatible endpoint, its region and a static access key. Elsewhere this spec calls a bucket's origin S3.
+Each S3-backed bucket has an origin: an S3-compatible endpoint, its region and a static access key. Elsewhere this spec calls a bucket's origin S3.
 
 - **Compatibility:** an origin speaks S3's API, signed with SigV4 and addressed path-style, and honors `If-Match` and `If-None-Match` on whole and ranged reads. Fills rely on `If-Match` to keep one version's bytes under one ETag.
 - **From the config:** `[origins.<bucket>]` names one bucket's origin, and `[origin]` every other bucket's. A bucket neither names gets 404 `NoSuchBucket`. With `[metadata]`, the metadata service names each bucket's origin instead.
@@ -168,6 +176,8 @@ With `[metadata]`, a service names each bucket's origin and each client's grants
 - **Reference service:** `s3-accelerator-metadata` serves buckets and clients from a TOML file, with an optional default origin for buckets it doesn't list. On `SIGHUP` it reloads the file, sends each bucket whose origin changed to every node's admin listener it lists, and each client whose secret or grants changed to every gateway's, trying each process three times before leaving it to its TTLs. It pushes only names it has served, since clients' names come from unauthenticated requests; a process that remembered a name as unknown learns of it once `unknown_ttl_ms` passes. The token and listen address take a restart, since processes check invalidations with the token their own config names.
 
 ### S3 API
+
+For S3-backed buckets the following rules apply.
 
 - **Served from cache:** `GetObject` (including ranges and conditionals on one strong ETag) and `HeadObject`. Reads with `versionId`, `partNumber` or another query parameter besides `x-id` and the response overrides, with `If-Modified-Since` or `If-Unmodified-Since`, or with a wildcard, list or weak ETag in `If-Match` or `If-None-Match` pass through to S3.
 - **Proxied to S3** through storage nodes: every other operation.

@@ -243,3 +243,74 @@ async fn a_hit_carries_the_checksums_a_miss_did() {
     assert!(checksums[0].is_some(), "the upload's checksum comes back");
     assert_eq!(checksums[0], checksums[1]);
 }
+
+/// Same object operations on s3proxy, the S3-backed accelerator, and the
+/// standalone example. Only the first two provide bucket management.
+#[tokio::test]
+#[ignore = "needs a live S3 endpoint or the standalone cache"]
+async fn direct_object_round_trip() {
+    let client = client();
+    let bucket = match std::env::var("CONFORMANCE_CACHE_ONLY_BUCKET") {
+        Ok(bucket) => bucket,
+        Err(_) => bucket(&client, "direct-values").await,
+    };
+    let key = "object/whole";
+    let body = pattern(2 * 1024 * 1024 + 17, 7);
+    let etag = put(&client, &bucket, key, &body).await;
+    let head = client
+        .head_object()
+        .bucket(&bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.e_tag(), Some(etag.as_str()));
+    assert_eq!(head.content_length(), Some(body.len() as i64));
+    let read = client
+        .get_object()
+        .bucket(&bucket)
+        .key(key)
+        .if_match(&etag)
+        .range("bytes=1048555-1048599")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        read.body.collect().await.unwrap().to_vec(),
+        body[1048555..1048600]
+    );
+    let read = client
+        .get_object()
+        .bucket(&bucket)
+        .key(key)
+        .checksum_mode(ChecksumMode::Enabled)
+        .send()
+        .await
+        .unwrap();
+    assert!(read.checksum_crc32().is_some());
+    assert!(read.body.collect().await.unwrap().to_vec() == body);
+    put(&client, &bucket, key, b"replacement").await;
+    let read = client
+        .get_object()
+        .bucket(&bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.body.collect().await.unwrap().to_vec(), b"replacement");
+    client
+        .delete_object()
+        .bucket(&bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+    let error = client
+        .get_object()
+        .bucket(&bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(status(&error), Some(404));
+}

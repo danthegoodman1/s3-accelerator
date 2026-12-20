@@ -113,6 +113,8 @@ pub enum NodeRequest {
     /// A client's request the node passes to S3 under the cluster's
     /// signature. The request's body follows.
     Forward(Forward),
+    /// A distinct kind prevents writes from reaching S3 on a mismatched peer.
+    CacheOnly(Forward),
 }
 
 /// A client's request, as the gateway authenticated and authorized it.
@@ -263,8 +265,12 @@ fn encode<'r>(
             add(READS, reads);
             return ("POST", Target::Root);
         }
-        NodeRequest::Forward(forward) => {
-            add(KIND, &"forward");
+        NodeRequest::Forward(forward) | NodeRequest::CacheOnly(forward) => {
+            let kind = match request {
+                NodeRequest::CacheOnly(_) => "cache-only",
+                _ => "forward",
+            };
+            add(KIND, &kind);
             add(METHOD, &forward.method);
             add(PAYLOAD, &forward.payload_hash);
             for (name, value) in &forward.headers {
@@ -349,6 +355,7 @@ fn encode<'r>(
         NodeRequest::Read(_)
         | NodeRequest::Ring
         | NodeRequest::Forward(_)
+        | NodeRequest::CacheOnly(_)
         | NodeRequest::Lease { .. }
         | NodeRequest::LeaseReport { .. } => "GET",
     };
@@ -389,15 +396,20 @@ pub fn decode_request(
                 reads: number(READS)?,
             });
         }
-        "forward" => {
-            return Ok(NodeRequest::Forward(Forward {
+        kind @ ("forward" | "cache-only") => {
+            let forward = Forward {
                 method: field(METHOD)?.to_string(),
                 path: path.to_string(),
                 query: query.to_string(),
                 headers: unprefixed(headers),
                 payload_hash: field(PAYLOAD)?.to_string(),
                 len,
-            }));
+            };
+            return Ok(if kind == "cache-only" {
+                NodeRequest::CacheOnly(forward)
+            } else {
+                NodeRequest::Forward(forward)
+            });
         }
         _ => {}
     }
@@ -808,7 +820,7 @@ mod tests {
         assert_eq!(request_head(&request, "secret", id, 9), parts);
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         let len = match &request {
-            NodeRequest::Forward(forward) => forward.len,
+            NodeRequest::Forward(forward) | NodeRequest::CacheOnly(forward) => forward.len,
             _ => 0,
         };
         assert_eq!(decode_request(path, query, &headers, len), Ok(request));
@@ -880,7 +892,7 @@ mod tests {
             placement: PlacementHash(7),
             reads: 312,
         });
-        round_trip(NodeRequest::Forward(Forward {
+        let forward = Forward {
             method: "PUT".into(),
             path: "/bucket/a%20b/../c".into(),
             query: "x-id=PutObject".into(),
@@ -890,7 +902,9 @@ mod tests {
             ],
             payload_hash: "UNSIGNED-PAYLOAD".into(),
             len: 5,
-        }));
+        };
+        round_trip(NodeRequest::Forward(forward.clone()));
+        round_trip(NodeRequest::CacheOnly(forward));
     }
 
     #[test]

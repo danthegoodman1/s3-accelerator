@@ -12,7 +12,7 @@ Non-goals until a phase names them: POSIX access, multipart-upload warming, SSE-
 - The core does no I/O, reads no clocks and starts no threads (`AGENTS.md`). It handles block locations and response heads; the server and simulator move bytes.
 - Every core feature ships with its simulator model, a property that fails on a wrong answer, and a planted bug that the simulator catches.
 - Build the smallest implementation that meets the phase gate. Add abstraction when a later phase needs it.
-- Execution order: Phase 1, S1, Phase 2, Phase 3, S2, Phase 4, Phase 5, S3, Phase 6, Phase 7, Phase 8, Phase 9, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 15, Phase 16.
+- Execution order: Phase 1, S1, Phase 2, Phase 3, S2, Phase 4, Phase 5, S3, Phase 6, Phase 7, Phase 8, Phase 9, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 15, Phase 16, Phase 17.
 
 ## Testing Strategy
 
@@ -746,3 +746,23 @@ Status ledger:
 | Complete | Gate | 16B Rerun on AWS | `final`, on `v-plain`'s fleet: 256 MiB first byte at p50 from 1.64 to 1.25 ms at one connection, 1.78 to 1.20 ms at 16, 3.20 to 1.72 ms at 64 and 3.52 to 1.73 ms at 256, with 115.81, 115.29 and 107.82 GiB/s at 16, 64 and 256 connections. Small hits and 4 KiB ranges held. |
 | Complete | Test | 16C Measure first-byte priority | The [syscall trace](crates/server/tests/zero_copy.rs) checks which thread sends the first 8 KiB of a long plaintext hit and repeats the read after dropping those pages. The [latency plan](loadtest/plans/latency.toml) measures short ranges alone and alongside bulk reads with separate histograms. |
 | Complete | Work | 16D Return the first range with metadata | A single-member gateway offers half its window on a full GET. With a 128-byte window, the second gateway in the simulator read 1,024 bytes in 16 node exchanges. The server tests cover gateway metadata eviction and the [EC2 benchmark](BENCHMARKS.md#warm-reads-on-ec2) exercises 256 MiB hits. Review gate 6D tracks tail latency under load. |
+
+## Phase 17: Cache-only buckets
+
+Goal:
+Support disposable, application-populated objects without an S3 origin. Preserve the S3 read path, storage budget and existing behavior.
+
+Scope:
+- 17A Define the cache-only API and model whole-object placement, publication, expiry and eviction in the deterministic core and simulator.
+- 17B Add authenticated gateway and node operations, bounded streaming uploads, snapshot reads and best-effort restart recovery.
+- 17C Exercise mixed deployments, failures, conformance, zero-copy and planted bugs.
+- 17D Compare S3 performance against the unmodified release and document the new mode and its measurements.
+
+Status ledger:
+
+| Status | Type | Item | Evidence / Gap |
+|---|---|---|---|
+| Complete | Core | 17A Model direct values | The [cache-only simulator scenarios](crates/sim/tests/cache_only.rs) compare 64,000 operations on three nodes with a separate whole-object model and exercise staging and aborts. The S3 simulator passed 100,000 seeds from 0. |
+| Complete | Server | 17B Store and serve direct values | [Server tests](crates/server/tests/cache_only.rs) cover a short or failed overwrite, a reader pinned across replacement and deletion, concurrent upload limits, recovery, corruption, expiry, grant checks and mixed configurations. |
+| Complete | Test | 17C Check conformance and isolation | 439 workspace tests passed with ignored cases included. The [SDK round trip](tests/api.rs) passed standalone, against s3proxy, through one process and through three nodes with metadata over plaintext and kernel TLS. The kernel reported 185 new TLS sessions. A three-node trace accounted for all 4 MiB with `sendfile` and `splice`. All 18 new planted bugs were caught by the cache-only simulator or server tests. |
+| Complete | Benchmark | 17D Compare both modes | [Benchmarks](BENCHMARKS.md#cache-only-buckets) cover direct writes and hits, paired S3-backed comparisons against `d08b2e5` and a real S3 control. The [standalone example](config/cache-only.toml) also passed the README's AWS CLI round trip. |

@@ -6,7 +6,7 @@ use crate::metrics::Metrics;
 use crate::origin::{HttpClient, Origin};
 use crate::sigv4::Credentials;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,7 @@ pub struct Origins {
     /// The metadata service, which names every bucket's origin when set.
     lookups: Option<Rc<Lookups<Arc<Origin>>>>,
     metrics: Arc<Metrics>,
+    cache_only: BTreeSet<String>,
 }
 
 impl Origins {
@@ -54,6 +55,7 @@ impl Origins {
                 )
             }),
             metrics,
+            cache_only: config.cache_only_buckets(),
         }
     }
 
@@ -91,6 +93,11 @@ impl Origins {
 
     /// `bucket`'s origin, and whether its entry is past its TTL.
     async fn resolve(&self, bucket: &str) -> Result<(Arc<Origin>, bool), Unresolved> {
+        // An older or misconfigured gateway must never be able to forward
+        // these buckets to the default origin.
+        if self.cache_only.contains(bucket) {
+            return Err(Unresolved::Unknown);
+        }
         let Some(lookups) = &self.lookups else {
             let origin = self.buckets.get(bucket).or(self.default.as_ref());
             return origin

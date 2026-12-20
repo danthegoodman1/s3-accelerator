@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache_only;
 pub mod doorkeeper;
 pub mod formats;
 pub mod gateway;

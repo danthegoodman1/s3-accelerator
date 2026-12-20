@@ -27,6 +27,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+DIRECT = "crates/core/src/cache_only.rs"
+VALUES = "crates/server/src/cache_only.rs"
 NODE = "crates/core/src/node.rs"
 STORE = "crates/core/src/store.rs"
 CONFIG = "crates/server/src/config.rs"
@@ -59,6 +61,45 @@ LOAD_RUN = "crates/load/src/run.rs"
 STEP_TIMEOUT = 600
 
 MUTANTS = [
+    ("cache-only placement uses a chunk instead of the whole key",
+     [(DIRECT, "ring.owner(Placement::Home(key).hash())", "ring.owner(Placement::Chunk(key, 1).hash())")]),
+    ("cache-only eviction picks the hottest value",
+     [(DIRECT, "self.lru.first_key_value()", "self.lru.last_key_value()")]),
+    ("cache-only metadata grows past its limit",
+     [(DIRECT, "self.values.len() >= self.limit ||", "")]),
+    ("cache-only TTL lasts through the deadline",
+     [(DIRECT, "now >= deadline", "now > deadline")]),
+    ("cache-only upload reservations ignore concurrent bodies",
+     [(DIRECT, "size > self.capacity - self.staging", "size > self.capacity")]),
+    ("cache-only replacement charges both versions",
+     [(DIRECT, "self.delete(&key); let mut discarded",
+               "let old = self.bytes; self.delete(&key); self.bytes = old; let mut discarded")]),
+    ("cache-only config allows a conflicting origin",
+     [(CONFIG, "self.origins.contains_key(name) || self.cache.buckets.contains_key(name)",
+               "self.cache.buckets.contains_key(name)")]),
+    ("cache-only data goes to S3 on a mismatched peer",
+     [(PROTOCOL, 'NodeRequest::CacheOnly(_) => "cache-only",', 'NodeRequest::CacheOnly(_) => "forward",')]),
+    ("cache-only buckets fall through to a default origin",
+     [(ORIGINS, "if self.cache_only.contains(bucket) {", "if false {")]),
+    ("cache-only uploads displace the published object before completion",
+     [(VALUES, "let upload = self.next.get();", "self.index.borrow_mut().delete(&key); let upload = self.next.get();")]),
+    ("cache-only deletes leave the key readable",
+     [(VALUES, "self.remove(&key).await?; Ok((empty(204", "Ok((empty(204")]),
+    ("cache-only recovery serves corrupt bytes",
+     [(VALUES, "body.limit() == 0 && hex::encode(digest.finalize())", "true || body.limit() == 0 && hex::encode(digest.finalize())")]),
+    ("cache-only recovery forgets expiration",
+     [(VALUES, "expires: self.expires.map(Time),", "expires: None,")]),
+    ("cache-only recovery leaves abandoned uploads",
+     [(VALUES, 'Some("upload") => fs::remove_file(file)?,', 'Some("upload") => (),')]),
+    ("cache-only uploads ignore a bad checksum",
+     [(VALUES, ".is_some_and(|given| given != crc)", ".is_some_and(|_| false)")]),
+    ("cache-only reads ignore the requested offset",
+     [(VALUES, "zero_copy::send_file(&socket, &file, offset, len)", "zero_copy::send_file(&socket, &file, 0, len)")]),
+    ("cache-only accepts a multipart initiation as a value",
+     [(VALUES, '"PUT" => plain', '"PUT" | "POST" => head.method == "POST" || plain'),
+      (VALUES, '"PUT" => { storage', '"PUT" | "POST" => { storage')]),
+    ("cache-only ignores unsupported write options",
+     [(VALUES, '"PUT" => plain && write_headers(head)', '"PUT" => plain')]),
     ("a full hit rate hides first-use checksum checks",
      [("crates/load/src/report.rs", "if verified > 0.0 {", "if false {")]),
     ("a large hit waits for a worker before sending cached bytes",

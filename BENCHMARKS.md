@@ -2,6 +2,64 @@
 
 We measured [warm EC2 reads](#warm-reads-on-ec2), [local hits](#local-time-to-first-byte) and [core operations](#bounded-planning-and-recovery) with release builds on December 13, 2026. The [archive](#earlier-benchmark-runs) includes the 192-member scale test.
 
+## Cache-only buckets
+
+On December 20, 2026, one local storage node and one gateway served a cache-only bucket without an origin. The benchmark ran them as separate processes, with the client on the same host. All three shared CPUs 0–7 of an Intel Core Ultra 9 285 with 125 GiB of RAM, a Micron MTFDKBA2T0TGD-2BK15ABLT NVMe drive and Linux 7.0.0-48-generic. Connections used plaintext on loopback. Each request used SigV4 with `UNSIGNED-PAYLOAD`. The node still computed SHA-256 and CRC32 for each PUT.
+
+Each row shows the median across five release runs, with the full throughput range. Time starts when the client sends the request and ends at the first response byte. For a PUT that includes the upload and atomic publication. The node does not sync each PUT to stable storage.
+
+| Operation | Clients | Requests per run | GiB/s | Min–max GiB/s | p50, ms | p99, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| PUT 64 MiB | 32 | 64 | 5.06 | 5.03–5.53 | 344.59 | 658.30 |
+| GET 64 MiB, page cache | 32 | 512 | 28.87 | 28.43–29.46 | 2.77 | 7.09 |
+| GET 64 MiB, page cache | 1 | 512 | 10.82 | 10.66–11.35 | 0.52 | 1.06 |
+| GET 64 MiB, drive | 32 | 64 | 5.69 | 3.36–6.11 | 1.15 | 4.45 |
+| GET 64 KiB range | 32 | 5,000 | 7.11 | 6.80–7.30 | 0.20 | 0.85 |
+| GET 64 KiB range | 1 | 1,000 | 0.19 | 0.11–0.42 | 0.22 | 1.02 |
+
+The benchmark writes 4 GiB of distinct objects, reads all 64 back, then repeatedly reads 32 of them. Before the drive test it syncs each file and requests page eviction with `POSIX_FADV_DONTNEED`. The kernel reported a median 3.99 GiB of drive reads for 4 GiB served. The client checks lengths and samples body bytes. The benchmark fails if the S3 stand-in receives a single request.
+
+To reproduce one run, use an empty benchmark directory on the drive being tested. The benchmark recreates its workload subdirectory.
+
+```console
+cargo build --release -p s3-accelerator -p s3-accelerator-bench
+taskset -c 0-7 target/release/s3-accelerator-bench --dir target/bench --only cache-only --clients 32 --scale 0.25 --hit-passes 16
+```
+
+### S3-backed comparison
+
+We kept a release build of `d08b2e5` and used the same benchmark client for both servers. For local S3-backed tests, replace `--only cache-only` above with `--only hits` and select each binary with `--server PATH`. The S3 stand-in waits 20 ms per request. Both servers used immutable objects, admission on first read, a 4 GiB fill budget and no cache-only configuration.
+
+In the first five runs per build, interleaved with the cache-only runs, median warm throughput was 27.00 GiB/s before and 26.67 GiB/s after. First reads fell from 3.36 to 2.36 GiB/s. Three runs of the new build took 3–11 seconds after the client finished before the benchmark could start measuring hits. It normally takes about 0.6 seconds to observe the end of fills and half a second without writes.
+
+We repeated the comparison without cache-only runs, reversing the order of the two builds for each of six pairs. The last pair saw **both** servers spend about 11 seconds settling. The table gives medians and full ranges in GiB/s.
+
+| S3-backed operation | Before | With cache-only support |
+|---|---:|---:|
+| First reads including fills | 3.28 (2.10–3.52) | 3.21 (2.38–3.53) |
+| Page cache, 32 clients | 26.61 (21.20–26.95) | 26.30 (21.07–27.26) |
+| Page cache, 1 client | 10.62 (3.19–11.01) | 10.64 (3.18–10.79) |
+| Drive, 32 clients | 2.63 (1.65–2.88) | 2.96 (1.93–4.05) |
+| 64 KiB ranges, 32 clients | 5.58 (4.90–5.68) | 5.47 (4.90–5.59) |
+| 64 KiB ranges, 1 client | 1.08 (0.74–1.22) | 0.94 (0.83–1.32) |
+
+The median p99 for 32-client warm reads was 7.58 ms before and 7.79 ms after. For 64 KiB ranges it was 0.52 and 0.63 ms. Small differences and tail latencies deserve checking on the target hardware. These runs do not establish a performance guarantee, especially when two workloads compete for the same drive.
+
+After tightening write validation and keeping cache-only upload state out of S3 connections, we checked the final release build in four more alternating pairs. Using `--scale 0.125 --hit-passes 32` reduced the fill to 2 GiB and doubled the warm sample to 1,024 requests per run. Median throughput for 32 clients went from 2.91 to 3.13 GiB/s on fills, 25.98 to 25.84 GiB/s on warm GETs, 5.70 to 5.56 GiB/s from the drive and 5.12 to 5.02 GiB/s on ranges. A separate repeat of the original cache-only workload on this build measured 4.78 GiB/s on PUTs, 30.07 GiB/s on warm GETs and 3.22 GiB/s from the drive.
+
+### AWS S3 control
+
+During development we also read eight 4 MiB objects from a temporary private S3 bucket in `us-east-1` through a local gateway and node in one process. One client read each object in order, then read all eight again. Four runs per build alternated which build came first, each with an empty cache. The new build also had an unused cache-only bucket configured. All 128 responses matched the original bytes. The node counted eight S3 requests per run, all on the first pass.
+
+| Median over 32 GETs per build | Before | With cache-only support |
+|---|---:|---:|
+| Cold, response headers | 89.040 ms | 87.571 ms |
+| Cold, complete object | 910.147 ms | 913.667 ms |
+| Warm, response headers | 0.594 ms | 0.563 ms |
+| Warm, complete object | 1.332 ms | 1.276 ms |
+
+These are client timings across a WAN to S3. They include connection setup on the first GET. The [EC2 measurements](#warm-reads-on-ec2) below used different machines and workloads.
+
 ## Warm reads on EC2
 
 One storage node delivered **74.4 Gb/s of payload** on a 75 Gb/s link with 16 concurrent 256 MiB GETs. The first response bytes arrived in **3.919 ms at p99**. The node’s outbound bandwidth allowance counter rose during both the bulk and mixed runs. With the default host settings, 4 KiB reads alone took 1.767 ms at p99 with 16 connections. The [CPU idle latency test](#cpu-idle-latency) used the same hosts and server binary.

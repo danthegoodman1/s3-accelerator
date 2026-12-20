@@ -112,6 +112,7 @@ const PAGES_WAIT: Duration = Duration::from_secs(30);
 const PAGES_RECHECK: Duration = Duration::from_millis(10);
 
 pub struct NodeEngine {
+    pub(crate) cache_only: Option<Rc<crate::cache_only::Storage>>,
     started: Instant,
     metrics: Arc<Metrics>,
     origins: Rc<Origins>,
@@ -190,6 +191,7 @@ impl NodeEngine {
         metrics: Arc<Metrics>,
     ) -> SharedNode {
         let engine = Rc::new(RefCell::new(NodeEngine {
+            cache_only: None,
             down: Vec::new(),
             started: Instant::now(),
             metrics,
@@ -238,6 +240,11 @@ impl NodeEngine {
             this.pump()
         };
         start(engine, work);
+    }
+
+    pub(crate) fn owns(engine: &SharedNode, key: &ObjectKey) -> bool {
+        let this = engine.borrow();
+        s3_accelerator_core::cache_only::home(this.node.ring(), key) == Some(this.node.id())
     }
 
     /// The node's ring.
@@ -488,6 +495,9 @@ impl NodeEngine {
             let mut this = engine.borrow_mut();
             let now = this.now();
             this.node.on_tick(now);
+            if let Some(storage) = &this.cache_only {
+                storage.tick();
+            }
             let visibility = this.events.visibility;
             let events = &mut this.events;
             events
@@ -513,7 +523,7 @@ impl NodeEngine {
 
     pub fn is_idle(engine: &SharedNode) -> bool {
         let this = engine.borrow();
-        this.node.is_idle()
+        this.node.is_idle() && this.cache_only.as_ref().is_none_or(|s| s.idle())
     }
 
     /// Rewrites the metadata file least recently used first, syncs the
@@ -1428,6 +1438,16 @@ async fn serve_connection(
                 log!(Warn, "a gateway's request is malformed", error = error);
                 return refuse(&mut connection, 400, len).await;
             }
+            Ok(NodeRequest::CacheOnly(forward)) => {
+                // Keep the upload and recovery state out of every S3
+                // connection's future.
+                let serving =
+                    crate::cache_only::serve(&mut connection, engine, forward, head.keep_alive);
+                if Box::pin(serving).await? {
+                    continue;
+                }
+                return Ok(());
+            }
             Ok(NodeRequest::Forward(forward)) => {
                 let keep_alive = head.keep_alive;
                 let forwarded =
@@ -1442,7 +1462,7 @@ async fn serve_connection(
         // Only forwarded requests carry a body.
         connection.read_body(len).await?;
         let reply = match request {
-            NodeRequest::Forward(_) => unreachable!("forwarded above"),
+            NodeRequest::Forward(_) | NodeRequest::CacheOnly(_) => unreachable!("forwarded above"),
             NodeRequest::Purge { key, passed_on } => {
                 // A purge that is not durable goes unconfirmed, and its
                 // coordinator tells the node again.

@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The origin of every bucket `origins` doesn't name, and of requests
-    /// naming no bucket. Only storage nodes reach origins.
+    /// The default for S3-backed buckets and requests naming no bucket.
+    /// Only storage nodes reach origins.
     pub origin: Option<OriginConfig>,
     /// Origins of single buckets, by bucket name.
     #[serde(default)]
@@ -30,6 +30,7 @@ pub struct Config {
     pub clients: Vec<Client>,
     #[serde(default)]
     pub cache: CacheConfig,
+    pub cache_only: Option<CacheOnlyConfig>,
     pub cluster: ClusterConfig,
     pub gateway: Option<GatewayConfig>,
     pub node: Option<NodeConfig>,
@@ -217,7 +218,34 @@ pub struct NodeConfig {
     pub data_dir: String,
 }
 
+/// Direct-access buckets have their own budget and no implicit default.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheOnlyConfig {
+    pub capacity_bytes: u64,
+    #[serde(default = "default_max_objects")]
+    pub max_objects: usize,
+    pub buckets: BTreeMap<String, CacheOnlyBucket>,
+}
+
+fn default_max_objects() -> usize {
+    100_000
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheOnlyBucket {
+    pub ttl_ms: Option<u64>,
+}
+
 impl Config {
+    pub(crate) fn cache_only_buckets(&self) -> BTreeSet<String> {
+        self.cache_only
+            .iter()
+            .flat_map(|c| c.buckets.keys().cloned())
+            .collect()
+    }
+
     /// Settings a process could not run with.
     pub fn check(&self) -> Result<(), String> {
         if self.gateway.is_none() && self.node.is_none() {
@@ -265,9 +293,26 @@ impl Config {
                     .into(),
             );
         }
+        if let Some(local) = &self.cache_only {
+            if local.capacity_bytes == 0 || local.max_objects == 0 || local.buckets.is_empty() {
+                return Err("[cache_only] needs positive capacity_bytes, max_objects and at least one bucket".into());
+            }
+            for (name, bucket) in &local.buckets {
+                if name.is_empty() || name.contains(['/', '*']) || bucket.ttl_ms == Some(0) {
+                    return Err(format!("invalid cache-only bucket or ttl_ms for {name:?}"));
+                }
+                if self.origins.contains_key(name) || self.cache.buckets.contains_key(name) {
+                    return Err(format!("bucket {name} has both cache-only and S3 settings"));
+                }
+            }
+        }
         if let Some(node) = &self.node {
-            if self.origin.is_none() && self.origins.is_empty() && self.metadata.is_none() {
-                return Err("a node needs [origin], [origins] or [metadata]".into());
+            if self.origin.is_none()
+                && self.origins.is_empty()
+                && self.metadata.is_none()
+                && self.cache_only.is_none()
+            {
+                return Err("a node needs [origin], [origins], [metadata] or [cache_only]".into());
             }
             if !ids.contains(&node.id) {
                 return Err(format!("node {} is not in cluster.nodes", node.id));

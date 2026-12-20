@@ -66,21 +66,26 @@ impl Client {
         }
     }
 
-    async fn get(&mut self, get: &Get) -> io::Result<Fetched> {
+    async fn transfer(&mut self, get: &Get, put: bool) -> io::Result<Fetched> {
         let host = format!("127.0.0.1:{}", self.target.port);
         let mut headers = vec![("host".to_string(), host)];
         if let Some((first, last)) = get.range {
             headers.push(("range".to_string(), format!("bytes={first}-{last}")));
         }
+        let (start, size) = origin::object(&get.path).expect("a benchmark key");
+        let method = if put { "PUT" } else { "GET" };
         self.signer.sign(
-            "GET",
+            method,
             &get.path,
             "",
             &mut headers,
             UNSIGNED_PAYLOAD,
             sigv4::unix_now(),
         );
-        let mut request = format!("GET {} HTTP/1.1\r\n", get.path);
+        let mut request = format!("{method} {} HTTP/1.1\r\n", get.path);
+        if put {
+            request.push_str(&format!("content-length: {size}\r\n"));
+        }
         for (name, value) in &headers {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -91,9 +96,29 @@ impl Client {
         };
         let sent = Instant::now();
         stream.write_all(request.as_bytes()).await?;
+        if put {
+            let mut offset = 0;
+            while offset < size {
+                let bytes = origin::piece(start, offset, size - offset);
+                stream.write_all(bytes).await?;
+                offset += bytes.len() as u64;
+            }
+        }
         let (status, len, first_byte, mut held) =
             read_head(&mut stream, &mut self.buffer, sent).await?;
-        let (start, size) = origin::object(&get.path).expect("a benchmark key");
+        if put {
+            if status != 200 || len != 0 {
+                return Err(io::Error::other(format!(
+                    "{}: PUT status {status}, length {len}",
+                    get.path
+                )));
+            }
+            self.stream = Some(stream);
+            return Ok(Fetched {
+                bytes: size,
+                first_byte,
+            });
+        }
         let (first, last) = get.range.unwrap_or((0, size - 1));
         let expected = last - first + 1;
         if status != 200 && status != 206 || len != expected {
@@ -208,9 +233,13 @@ impl Outcome {
     }
 }
 
-/// Sends `gets` in order from `clients` clients, each taking the next GET
-/// once its last is answered.
-pub async fn run(target: &Target, clients: usize, gets: Vec<Get>) -> io::Result<Outcome> {
+/// Each client takes the next object once its last GET or PUT is answered.
+pub async fn run(
+    target: &Target,
+    clients: usize,
+    gets: Vec<Get>,
+    put: bool,
+) -> io::Result<Outcome> {
     let gets = Arc::new(gets);
     let next = Arc::new(AtomicUsize::new(0));
     let started = Instant::now();
@@ -225,7 +254,7 @@ pub async fn run(target: &Target, clients: usize, gets: Vec<Get>) -> io::Result<
                     let Some(get) = gets.get(index) else {
                         return Ok::<_, io::Error>(fetched);
                     };
-                    fetched.push(client.get(get).await?);
+                    fetched.push(client.transfer(get, put).await?);
                 }
             })
         })

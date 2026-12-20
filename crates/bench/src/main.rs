@@ -4,6 +4,8 @@
 //!
 //! - Hits and fills: throughput of first reads and of hits from the page
 //!   cache and from the drive, and time to first byte of range reads.
+//! - With `--only cache-only`, populate the same objects via direct PUTs
+//!   and measure hits without configuring an origin.
 //! - Scan and reread: a cache smaller than the data, objects of mixed
 //!   sizes, and the doorkeeper: what a scan costs a hot set, and the byte
 //!   hit ratio and drive writes of Zipf-distributed rereads.
@@ -56,7 +58,7 @@ struct Args {
     latency: Duration,
     /// The slab file's extent size.
     extent: u64,
-    /// The one section to run: hits, scan, shift or transports.
+    /// The one section to run: hits, cache-only, scan, shift or transports.
     only: Option<String>,
     /// How often to scrape each process's metrics, if at all.
     scrape: Option<Duration>,
@@ -158,8 +160,13 @@ async fn main() {
         runs("shift"),
         runs("transports"),
     );
-    if hits {
-        bench.hits_and_fills().await;
+    let local = bench.args.only.as_deref() == Some("cache-only");
+    if hits || local {
+        assert!(
+            !(local && bench.args.metadata),
+            "cache-only uses static grants"
+        );
+        bench.hits_and_fills(local).await;
     }
     if scan {
         bench.scan_and_reread().await;
@@ -210,6 +217,7 @@ impl Bench {
     fn cluster(&self, name: &str, cache: u64, policy: &str, transport: Transport) -> Cluster {
         let setup = Setup {
             cache,
+            cache_only: self.args.only.as_deref() == Some("cache-only"),
             extent: self.args.extent,
             policy,
             transport,
@@ -231,6 +239,17 @@ impl Bench {
         clients: usize,
         gets: Vec<Get>,
     ) -> Row {
+        self.transfer(cluster, workload, clients, gets, false).await
+    }
+
+    async fn transfer(
+        &self,
+        cluster: &Cluster,
+        workload: &str,
+        clients: usize,
+        gets: Vec<Get>,
+        put: bool,
+    ) -> Row {
         eprintln!("{workload}");
         cluster.settle().await;
         let target = Target {
@@ -239,7 +258,7 @@ impl Bench {
         };
         let (before, from_s3) = (cluster.counters(), self.s3_bytes());
         let started = monotonic();
-        let outcome = client::run(&target, clients, gets)
+        let outcome = client::run(&target, clients, gets, put)
             .await
             .unwrap_or_else(|error| panic!("{workload}: {error}"));
         // CLOCK_MONOTONIC seconds, as `perf record -k CLOCK_MONOTONIC`
@@ -290,20 +309,26 @@ impl Bench {
 
     /// First reads of 64 MiB objects into a cache that holds them all,
     /// then hits from the page cache and from the drive, and range reads.
-    async fn hits_and_fills(&mut self) {
+    async fn hits_and_fills(&mut self, local: bool) {
         let count = ((256.0 * self.args.scale) as u64).max(4);
         let size = 64 * MIB;
         let cache =
             (count * size * 5 / 4).next_multiple_of(self.args.extent) + 8 * self.args.extent;
         let policy = "immutable = true\nadmit_on_first_read = true";
-        let cluster = self.cluster("hits", cache, policy, Transport::Plaintext);
+        let section = if local { "cache-only" } else { "hits" };
+        let cluster = self.cluster(section, cache, policy, Transport::Plaintext);
         let clients = self.args.clients;
         let objects: Vec<Get> = (0..count)
             .map(|index| whole(&format!("/bench/fill/obj-{index}-{size}")))
             .collect();
         let mut rows = Vec::new();
+        let first = if local {
+            "Direct PUTs"
+        } else {
+            "First reads (fills)"
+        };
         rows.push(
-            self.measure(&cluster, "First reads (fills)", clients, objects.clone())
+            self.transfer(&cluster, first, clients, objects.clone(), local)
                 .await,
         );
         rows.push(
@@ -349,6 +374,20 @@ impl Bench {
             self.measure(&cluster, "64 KiB range hits, 1 client", 1, one)
                 .await,
         );
+        if local {
+            cluster.stop();
+            assert_eq!(
+                self.origin
+                    .requests
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            let notes = format!(
+                "{count} objects of 64 MiB, no S3 origin. PUT measures bytes uploaded and time to acknowledgement. Each page-cache measurement covers {warm} objects with {passes} reads per object. The drive measurement follows a sync and page drop for each file."
+            );
+            self.table("Cache-only buckets", &rows, &notes);
+            return;
+        }
         let misses = (0..200)
             .map(|index| {
                 let first = random.below(size - 64 * 1024);
