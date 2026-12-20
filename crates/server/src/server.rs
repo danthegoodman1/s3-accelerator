@@ -129,6 +129,15 @@ pub async fn run_with(
     stop: impl Future<Output = ()> + 'static,
     leave: impl Future<Output = ()> + 'static,
 ) -> io::Result<()> {
+    // The first concurrent uploads open sockets and staging files. Growing
+    // Linux's shared descriptor table then can stall unrelated S3 reads
+    // for an RCU grace period. Grow it once before serving, leaving no
+    // extra descriptor open. Smaller process limits are fine.
+    if config.cache_only.is_some()
+        && let Some(listener) = listeners.gateway.as_ref().or(listeners.node.as_ref())
+    {
+        let _ = rustix::io::fcntl_dupfd_cloexec(listener, 1023);
+    }
     let config = Arc::new(config);
     let secret: Rc<str> = config.cluster.secret.as_str().into();
     let client_tls = config

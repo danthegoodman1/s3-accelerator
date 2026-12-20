@@ -757,6 +757,7 @@ Scope:
 - 17B Add authenticated gateway and node operations, bounded streaming uploads, snapshot reads and best-effort restart recovery.
 - 17C Exercise mixed deployments, failures, conformance, zero-copy and planted bugs.
 - 17D Compare S3 performance against the unmodified release and document the new mode and its measurements.
+- 17E Bound the work a cache-only publication can do on the node thread and measure S3 reads during concurrent uploads and mass eviction.
 
 Status ledger:
 
@@ -766,3 +767,4 @@ Status ledger:
 | Complete | Server | 17B Store and serve direct values | [Server tests](crates/server/tests/cache_only.rs) cover a short or failed overwrite, a reader pinned across replacement and deletion, concurrent upload limits, recovery, corruption, expiry, grant checks and mixed configurations. |
 | Complete | Test | 17C Check conformance and isolation | 439 workspace tests passed with ignored cases included. The [SDK round trip](tests/api.rs) passed standalone, against s3proxy, through one process and through three nodes with metadata over plaintext and kernel TLS. The kernel reported 185 new TLS sessions. A three-node trace accounted for all 4 MiB with `sendfile` and `splice`. All 18 new planted bugs were caught by the cache-only simulator or server tests. |
 | Complete | Benchmark | 17D Compare both modes | [Benchmarks](BENCHMARKS.md#cache-only-buckets) cover direct writes and hits, paired S3-backed comparisons against `d08b2e5` and a real S3 control. The [standalone example](config/cache-only.toml) also passed the README's AWS CLI round trip. |
+| Complete | Performance | 17E Keep S3 reads moving during cache-only writes | [Simulator tests](crates/sim/tests/cache_only.rs) check the shared 128-victim budget for expiration and LRU. [Server tests](crates/server/tests/cache_only.rs) cover a replacement across 299 recovered victims, restart and descriptor limits. The tests caught all five additional planted bugs. In [five paired runs](BENCHMARKS.md#s3-reads-during-cache-only-writes) with 32 readers, the median slowest S3 hit during eviction fell from 22.30 to 3.92 ms. The median evicting PUT phase went from 0.767 to 0.914 seconds. |

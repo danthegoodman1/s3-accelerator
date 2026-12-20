@@ -6,6 +6,8 @@
 //!   cache and from the drive, and time to first byte of range reads.
 //! - With `--only cache-only`, populate the same objects via direct PUTs
 //!   and measure hits without configuring an origin.
+//! - With `--only mixed`, measure S3 range hits during cache-only PUTs
+//!   and a single PUT that evicts the entire cache-only working set.
 //! - Scan and reread: a cache smaller than the data, objects of mixed
 //!   sizes, and the doorkeeper: what a scan costs a hot set, and the byte
 //!   hit ratio and drive writes of Zipf-distributed rereads.
@@ -34,7 +36,7 @@ mod cluster;
 mod origin;
 
 use client::{Get, Outcome, Target};
-use cluster::{Cluster, Counters, Setup, Transport};
+use cluster::{Buckets, Cluster, Counters, Setup, Transport};
 use origin::Origin;
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -58,7 +60,7 @@ struct Args {
     latency: Duration,
     /// The slab file's extent size.
     extent: u64,
-    /// The one section to run: hits, cache-only, scan, shift or transports.
+    /// The one section to run: hits, cache-only, mixed, scan, shift or transports.
     only: Option<String>,
     /// How often to scrape each process's metrics, if at all.
     scrape: Option<Duration>,
@@ -160,13 +162,14 @@ async fn main() {
         runs("shift"),
         runs("transports"),
     );
-    let local = bench.args.only.as_deref() == Some("cache-only");
-    if hits || local {
-        assert!(
-            !(local && bench.args.metadata),
-            "cache-only uses static grants"
-        );
-        bench.hits_and_fills(local).await;
+    match bench.args.only.as_deref() {
+        Some("cache-only" | "mixed") if bench.args.metadata => {
+            panic!("cache-only buckets use static grants")
+        }
+        Some("mixed") => bench.mixed().await,
+        Some("cache-only") => bench.hits_and_fills(true).await,
+        _ if hits => bench.hits_and_fills(false).await,
+        _ => {}
     }
     if scan {
         bench.scan_and_reread().await;
@@ -217,7 +220,11 @@ impl Bench {
     fn cluster(&self, name: &str, cache: u64, policy: &str, transport: Transport) -> Cluster {
         let setup = Setup {
             cache,
-            cache_only: self.args.only.as_deref() == Some("cache-only"),
+            buckets: match self.args.only.as_deref() {
+                Some("cache-only") => Buckets::CacheOnly,
+                Some("mixed") => Buckets::Mixed,
+                _ => Buckets::S3,
+            },
             extent: self.args.extent,
             policy,
             transport,
@@ -305,6 +312,82 @@ impl Bench {
             );
         }
         let _ = writeln!(self.report, "\n{notes}\n");
+    }
+
+    /// Keep the S3 working set hot while exercising the node's shared
+    /// event loop. A single long pause may be invisible even at p99.
+    async fn mixed(&mut self) {
+        assert!(self.args.clients > 0, "mixed needs at least one reader");
+        let count = ((100_000.0 * self.args.scale) as u64).clamp(1, 100_000);
+        let size = count * 4096;
+        let policy = "immutable = true\nadmit_on_first_read = true";
+        let cluster = self.cluster("mixed", size, policy, Transport::Plaintext);
+        let target = Target {
+            port: cluster.gateway_port,
+            tls: None,
+        };
+        let mut probe = whole("/bench/hot/obj-1048576");
+        client::run(&target, 1, vec![probe.clone()], false)
+            .await
+            .unwrap();
+        cluster.settle().await;
+        probe.range = Some((0, 4095));
+        let requests = || {
+            self.origin
+                .requests
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = requests();
+        assert!(before > 0);
+        let small = (0..count)
+            .map(|n| whole(&format!("/scratch/small/obj-{n}-4096")))
+            .collect();
+        let large = whole(&format!("/scratch/large/obj-{size}"));
+        let _ = writeln!(
+            self.report,
+            "### S3-backed 4 KiB hits with cache-only writes\n\nEight writers fill the cache with {count} values of 4 KiB. One {size}-byte PUT then evicts them all. Times measure first response byte.\n"
+        );
+        let _ = writeln!(
+            self.report,
+            "| Concurrent work | Seconds | Reads | Reads/s | p50 | p99 | p99.9 | Max | Over 10 ms |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+        );
+        for (label, writers, puts) in [
+            ("None", 0, vec![]),
+            ("Small PUTs", 8, small),
+            ("Evicting PUT", 1, vec![large.clone()]),
+        ] {
+            eprintln!("{label}");
+            let work = async {
+                if writers == 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    client::run(&target, writers, puts, true).await?;
+                }
+                Ok(())
+            };
+            let reads = client::probe_during(&target, self.args.clients, &probe, work)
+                .await
+                .unwrap();
+            let elapsed = reads.elapsed.as_secs_f64();
+            let over = reads
+                .first_bytes
+                .iter()
+                .filter(|&&t| t > Duration::from_millis(10))
+                .count();
+            let _ = writeln!(
+                self.report,
+                "| {label} | {elapsed:.3} | {} | {:.0} | {} | {} | {} | {} | {over} |",
+                reads.requests,
+                reads.requests as f64 / elapsed,
+                millis(reads.first_byte(0.50)),
+                millis(reads.first_byte(0.99)),
+                millis(reads.first_byte(0.999)),
+                millis(*reads.first_bytes.iter().max().expect("a completed probe"))
+            );
+        }
+        client::run(&target, 1, vec![large], false).await.unwrap();
+        assert_eq!(requests(), before, "unexpected request to the origin");
+        cluster.stop();
     }
 
     /// First reads of 64 MiB objects into a cache that holds them all,

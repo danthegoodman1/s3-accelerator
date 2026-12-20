@@ -209,11 +209,16 @@ impl Storage {
                     {
                         let key = record.key();
                         unverified.insert(key.clone(), Arc::new(OnceCell::new()));
-                        let removed = index.publish(now(), key, record.value());
-                        for key in &removed {
-                            unverified.remove(key);
+                        let at = now();
+                        let mut pending = Some((key, record.value()));
+                        while let Some((key, value)) = pending {
+                            let batch = index.publish(at, key, value);
+                            for victim in &batch.discarded {
+                                unverified.remove(victim);
+                            }
+                            discard(&dir, batch.discarded);
+                            pending = batch.pending;
                         }
-                        discard(&dir, removed);
                     } else {
                         fs::remove_file(file)?;
                     }
@@ -239,7 +244,7 @@ impl Storage {
         let Ok(guard) = self.files.clone().try_write_owned() else {
             return;
         };
-        let expired = self.index.borrow_mut().expire(now(), 128);
+        let expired = self.index.borrow_mut().expire(now());
         if !expired.is_empty() {
             for key in &expired {
                 self.unverified.borrow_mut().remove(key);
@@ -446,14 +451,25 @@ impl Storage {
             ("etag".into(), value.etag.0.clone()),
             ("x-amz-checksum-crc32".into(), crc),
         ];
-        let victims = self.index.borrow_mut().publish(now(), key.clone(), value);
         self.unverified.borrow_mut().remove(key);
-        for victim in &victims {
-            self.unverified.borrow_mut().remove(victim);
-        }
-        if !victims.is_empty() {
-            let dir = self.dir.clone();
-            spawn_blocking(move || discard(&dir, victims)).await?;
+        // Keep the write guard across batches. A reader must never pair
+        // the old index entry with the file we just renamed. Release the
+        // RefCell between steps so other uploads can reserve staging space.
+        let at = now();
+        let mut pending = Some((key.clone(), value));
+        while let Some((key, value)) = pending {
+            let batch = self.index.borrow_mut().publish(at, key, value);
+            if !batch.discarded.is_empty() {
+                for victim in &batch.discarded {
+                    self.unverified.borrow_mut().remove(victim);
+                }
+                let dir = self.dir.clone();
+                spawn_blocking(move || discard(&dir, batch.discarded)).await?;
+            }
+            pending = batch.pending;
+            if pending.is_some() {
+                tokio::task::yield_now().await;
+            }
         }
         Ok((empty(200, headers), None))
     }

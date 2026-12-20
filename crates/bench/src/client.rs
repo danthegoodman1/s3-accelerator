@@ -10,7 +10,7 @@ use s3_accelerator::sigv4::{self, Credentials, Signer, UNSIGNED_PAYLOAD};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -259,6 +259,45 @@ pub async fn run(
             })
         })
         .collect();
+    collect(started, tasks).await
+}
+
+/// Warm every connection before the concurrent work starts. Include the
+/// last response on each connection even if it outlasts the writer.
+pub async fn probe_during(
+    target: &Target,
+    clients: usize,
+    get: &Get,
+    work: impl Future<Output = io::Result<()>>,
+) -> io::Result<Outcome> {
+    let start = Arc::new(tokio::sync::Barrier::new(clients + 1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    for _ in 0..clients {
+        let mut client = Client::new(target.clone());
+        client.transfer(get, false).await?;
+        let (start, stop, get) = (start.clone(), stop.clone(), get.clone());
+        tasks.push(tokio::spawn(async move {
+            start.wait().await;
+            let mut fetched = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                fetched.push(client.transfer(&get, false).await?);
+            }
+            Ok(fetched)
+        }));
+    }
+    start.wait().await;
+    let started = Instant::now();
+    let result = work.await;
+    stop.store(true, Ordering::Relaxed);
+    result?;
+    collect(started, tasks).await
+}
+
+async fn collect(
+    started: Instant,
+    tasks: Vec<tokio::task::JoinHandle<io::Result<Vec<Fetched>>>>,
+) -> io::Result<Outcome> {
     let mut outcome = Outcome {
         requests: 0,
         bytes: 0,

@@ -31,6 +31,17 @@ pub enum Refused {
     Busy,
 }
 
+/// One turn on the thread that also serves S3 reads.
+const BATCH: usize = 128;
+
+/// Keep access to the index serialized until the pending value is installed.
+/// Upload reservations are independent and can continue between turns.
+#[must_use]
+pub struct Publication {
+    pub discarded: Vec<ObjectKey>,
+    pub pending: Option<(ObjectKey, Value)>,
+}
+
 pub struct Cache {
     capacity: u64,
     limit: usize,
@@ -91,18 +102,32 @@ impl Cache {
         }
     }
 
-    /// Returns the keys whose files the owner should discard. Replace the
-    /// old generation in place, without counting its length twice.
-    pub fn publish(&mut self, now: Time, key: ObjectKey, value: Value) -> Vec<ObjectKey> {
+    /// After rename, make space for the new generation. Resume with the
+    /// same timestamp and pending value after giving other work a turn.
+    pub fn publish(&mut self, now: Time, key: ObjectKey, value: Value) -> Publication {
         assert!(value.size <= self.capacity);
         self.delete(&key);
-        let mut discarded = self.expire(now, usize::MAX);
+        let mut discarded = Vec::new();
         if value.expired(now) {
             discarded.push(key);
-            return discarded;
+            return Publication {
+                discarded,
+                pending: None,
+            };
         }
+        // Only collect expired values when space is needed. The periodic
+        // sweep handles the rest. Expiration and LRU share a single budget.
         while self.values.len() >= self.limit || value.size > self.capacity - self.bytes {
-            let victim = self.lru.first_key_value().unwrap().1.clone();
+            if discarded.len() == BATCH {
+                return Publication {
+                    discarded,
+                    pending: Some((key, value)),
+                };
+            }
+            let victim = self
+                .expired_key(now)
+                .unwrap_or_else(|| self.lru.first_key_value().unwrap().1)
+                .clone();
             self.delete(&victim);
             discarded.push(victim);
         }
@@ -113,14 +138,21 @@ impl Cache {
             self.deadlines.insert((deadline, key.clone()));
         }
         self.values.insert(key, (value, self.order));
-        discarded
+        Publication {
+            discarded,
+            pending: None,
+        }
     }
 
-    pub fn expire(&mut self, now: Time, limit: usize) -> Vec<ObjectKey> {
+    fn expired_key(&self, now: Time) -> Option<&ObjectKey> {
+        let (deadline, key) = self.deadlines.first()?;
+        (*deadline <= now).then_some(key)
+    }
+
+    pub fn expire(&mut self, now: Time) -> Vec<ObjectKey> {
         let mut discarded = Vec::new();
-        while discarded.len() < limit
-            && let Some((deadline, key)) = self.deadlines.first()
-            && *deadline <= now
+        while discarded.len() < BATCH
+            && let Some(key) = self.expired_key(now)
         {
             let key = key.clone();
             self.delete(&key);

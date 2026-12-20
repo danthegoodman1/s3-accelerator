@@ -153,6 +153,34 @@ async fn capacity_evicts_whole_cold_values_and_a_failed_overwrite_leaves_the_old
 }
 
 #[tokio::test]
+async fn a_replacement_evicts_multiple_batches_and_survives_restart() {
+    LocalSet::new()
+        .run_until(async {
+            let dir = data_dir();
+            let server = standalone(&dir, 300).await;
+            let client = common::Pinned::new(server.port);
+            put(server.port, KEY, b"x").await;
+            for n in 1..300 {
+                let path = format!("/scratch/victim-{n}");
+                assert_eq!(client.send("PUT", &path, vec![1]).await.0, 200);
+            }
+            server.stop().await;
+
+            // The victims also have pending verification state from recovery.
+            let server = standalone(&dir, 300).await;
+            let body = vec![7; 300];
+            put(server.port, KEY, &body).await;
+            assert_eq!(get(server.port, KEY).await.1, body);
+            assert_eq!(fs::read_dir(dir.join("cache-only")).unwrap().count(), 1);
+            server.stop().await;
+            let server = standalone(&dir, 300).await;
+            assert_eq!(get(server.port, KEY).await.1, body);
+            server.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn a_short_put_is_invisible_and_releases_its_staging_budget() {
     LocalSet::new()
         .run_until(async {
@@ -287,6 +315,40 @@ async fn a_mixed_cluster_keeps_the_namespaces_and_grants_separate() {
             assert_eq!(get(port, "/remote/k").await.1, b"origin");
             assert_eq!(origin.requests.get(), 2);
             server.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn mixed_processes_grow_the_descriptor_table_before_uploads() {
+    LocalSet::new()
+        .run_until(async {
+            let (origin_port, _) = start_origin().await;
+            for limit in [1024, 128] {
+                let dir = data_dir();
+                let cluster = Cluster::new(&dir, origin_port, "extents=1");
+                let start = |config: &Path, name: &str| {
+                    let contents = fs::read_to_string(config).unwrap();
+                    fs::write(config, format!("{contents}\n{LOCAL}")).unwrap();
+                    Process::limited(config, &dir.join(name), limit, limit)
+                };
+                let node = start(&cluster.node, "node.log");
+                common::listening(cluster.node_port).await;
+                let gateway = start(&cluster.gateway, "gateway.log");
+                common::listening(cluster.gateway_port).await;
+                assert_eq!(cluster.get("k").await.0, 200);
+                if limit == 1024 {
+                    for pid in [node.pid(), gateway.pid()] {
+                        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+                        let size = status
+                            .lines()
+                            .find_map(|line| line.strip_prefix("FDSize:"))
+                            .unwrap();
+                        assert!(size.trim().parse::<usize>().unwrap() >= 1024);
+                        assert!(!Path::new(&format!("/proc/{pid}/fd/1023")).exists());
+                    }
+                }
+            }
         })
         .await;
 }

@@ -45,7 +45,49 @@ We repeated the comparison without cache-only runs, reversing the order of the t
 
 The median p99 for 32-client warm reads was 7.58 ms before and 7.79 ms after. For 64 KiB ranges it was 0.52 and 0.63 ms. Small differences and tail latencies deserve checking on the target hardware. These runs do not establish a performance guarantee, especially when two workloads compete for the same drive.
 
-After tightening write validation and keeping cache-only upload state out of S3 connections, we checked the final release build in four more alternating pairs. Using `--scale 0.125 --hit-passes 32` reduced the fill to 2 GiB and doubled the warm sample to 1,024 requests per run. Median throughput for 32 clients went from 2.91 to 3.13 GiB/s on fills, 25.98 to 25.84 GiB/s on warm GETs, 5.70 to 5.56 GiB/s from the drive and 5.12 to 5.02 GiB/s on ranges. A separate repeat of the original cache-only workload on this build measured 4.78 GiB/s on PUTs, 30.07 GiB/s on warm GETs and 3.22 GiB/s from the drive.
+After tightening write validation and keeping cache-only upload state out of S3 connections, we checked the release build at `9130440` in four more alternating pairs. Using `--scale 0.125 --hit-passes 32` reduced the fill to 2 GiB and doubled the warm sample to 1,024 requests per run. Median throughput for 32 clients went from 2.91 to 3.13 GiB/s on fills, 25.98 to 25.84 GiB/s on warm GETs, 5.70 to 5.56 GiB/s from the drive and 5.12 to 5.02 GiB/s on ranges. A separate repeat of the original cache-only workload on this build measured 4.78 GiB/s on PUTs, 30.07 GiB/s on warm GETs and 3.22 GiB/s from the drive.
+
+### S3 reads during cache-only writes
+
+Can a node keep serving S3 hits when one PUT evicts 100,000 other objects? We ran the same gateway, node and client setup on CPUs 0–7. The client warmed one immutable 1 MiB S3 object from the local stand-in, then continuously read its first 4 KiB over 4 or 32 connections. Each phase began with warm connections. No requests reached the origin after warmup.
+
+1. Read for two seconds without writes.
+2. Keep reading while eight writers PUT 100,000 distinct 4 KiB values into a separate cache-only bucket.
+3. Keep reading through one 409,600,000-byte PUT. Its body fills the cache-only budget and displaces all 100,000 values.
+
+The original build (`9130440`) selected all victims in one pass. The updated build yields after at most 128 victims and prepares space for 1,024 file descriptors at startup when cache-only buckets are configured. Both builds support direct PUTs. The same client ran five pairs per reader count, reversing the order after each pair.
+
+Times measure the first response byte. Each row reports medians across five runs, including the median of each run’s slowest read. The last column counts slow reads across all five runs.
+
+| Readers | Concurrent work | Build | Reads/s | p99, ms | p99.9, ms | Max, ms | Reads over 10 ms |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 4 | None | Original | 139,840 | 0.05 | 0.12 | 0.90 | 0 |
+| 4 | None | Updated | 140,314 | 0.05 | 0.11 | 0.90 | 0 |
+| 4 | Small PUTs | Original | 79,212 | 0.09 | 0.12 | 0.59 | 0 |
+| 4 | Small PUTs | Updated | 79,033 | 0.09 | 0.12 | 0.66 | 0 |
+| 4 | Evicting PUT | Original | 127,312 | 0.10 | 0.47 | 21.71 | 20 |
+| 4 | Evicting PUT | Updated | 125,995 | 0.10 | 0.44 | 0.89 | 0 |
+| 32 | None | Original | 182,373 | 0.21 | 0.46 | 3.83 | 0 |
+| 32 | None | Updated | 181,155 | 0.21 | 0.52 | 2.19 | 0 |
+| 32 | Small PUTs | Original | 165,200 | 0.23 | 0.45 | 15.00 | 160 |
+| 32 | Small PUTs | Updated | 164,564 | 0.23 | 0.42 | 4.06 | 0 |
+| 32 | Evicting PUT | Original | 164,783 | 0.54 | 2.20 | 22.30 | 160 |
+| 32 | Evicting PUT | Updated | 166,511 | 0.49 | 1.19 | 3.92 | 0 |
+
+With 32 readers, 320 of 12,389,120 reads took over 10 ms during the two write phases on the original build. On the updated build, **none of 12,624,398 reads exceeded 10 ms**. The eviction pause was easy to miss at p99. The slowest read during eviction ranged from 20.83 to 23.63 ms across the original runs and 3.61 to 4.25 ms across the updated runs.
+
+The median eviction phase took longer, from 0.767 to 0.914 seconds with 32 readers and from 0.737 to 0.748 seconds with four. While the node yields to S3 work, new cache-only opens and publications wait until all batches finish.
+
+The first burst of small writes exposed a second pause. With batching alone, 143 of 12,129,491 reads exceeded 10 ms in five 32-reader runs. In five diagnostic runs with a longer 15-second read-only phase, all timed reads in that phase took less than 10 ms. While the first uploads opened sockets and staging files, Linux showed threads blocked in `expand_files` and `__wait_rcu_gp`. In one run `/proc/PID/status` showed the gateway’s descriptor table grow from 128 to 256 slots and the node’s from 64 to 128. Three control runs that started both processes with 256 slots saw no reads over 10 ms during small writes.
+
+The updated server briefly duplicates an existing listener at startup to grow the table. It closes the duplicate immediately and leaves the process limits unchanged. Larger bursts can still trigger another expansion. The throughput cost of sharing CPUs and storage remains visible, especially with four readers.
+
+To reproduce, use the release build above. Pass `--server PATH` to select a different build.
+
+```console
+taskset -c 0-7 target/release/s3-accelerator-bench --dir target/bench --only mixed --clients 4 --scale 1
+taskset -c 0-7 target/release/s3-accelerator-bench --dir target/bench --only mixed --clients 32 --scale 1
+```
 
 ### AWS S3 control
 

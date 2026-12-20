@@ -31,11 +31,18 @@ impl Transport {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Buckets {
+    S3,
+    CacheOnly,
+    Mixed,
+}
+
 /// The `[cache]` table and the bucket's policy.
 pub struct Setup<'a> {
     /// The cache's bytes, in extents of `extent` bytes.
     pub cache: u64,
-    pub cache_only: bool,
+    pub buckets: Buckets,
     pub extent: u64,
     pub policy: &'a str,
     pub transport: Transport,
@@ -116,17 +123,24 @@ impl Cluster {
         let admin_table = |port: u16| format!("\n[admin]\nlisten = \"127.0.0.1:{port}\"\n");
         let node_admin = admin_table(node_admin_port);
         let gateway_admin = admin_table(gateway_admin_port);
-        let extents = if setup.cache_only { 1 } else { cache / extent };
-        let bucket = if setup.cache_only {
-            format!("[cache_only]\ncapacity_bytes = {cache}\n[cache_only.buckets.bench]")
-        } else {
-            format!("[cache.buckets.bench]\n{policy}")
+        let local = |name: &str| {
+            format!("[cache_only]\ncapacity_bytes = {cache}\n[cache_only.buckets.{name}]")
+        };
+        let s3 = format!("[cache.buckets.bench]\n{policy}");
+        let (extents, bucket, extra_grant) = match setup.buckets {
+            Buckets::S3 => (cache / extent, s3, ""),
+            Buckets::CacheOnly => (1, local("bench"), ""),
+            Buckets::Mixed => (
+                cache.div_ceil(*extent),
+                format!("{s3}\n{}", local("scratch")),
+                ", { bucket = \"scratch\" }",
+            ),
         };
         let clients = match setup.metadata {
             true => String::new(),
             false => format!(
                 "[[clients]]\naccess_key_id = \"{ACCESS_KEY_ID}\"\n\
-                 secret_access_key = \"{SECRET_ACCESS_KEY}\"\ngrants = [{{ bucket = \"bench\" }}]\n"
+                 secret_access_key = \"{SECRET_ACCESS_KEY}\"\ngrants = [{{ bucket = \"bench\" }}{extra_grant}]\n"
             ),
         };
         let shared = format!(
@@ -155,7 +169,7 @@ nodes = [{{ id = 0, address = "127.0.0.1:{node_port}" }}]
             "[metadata]\nurl = \"http://127.0.0.1:{metadata_port}\"\ntoken = \"bench-token\"\n"
         );
         let (origins, gateway_metadata) = match setup.metadata {
-            false if setup.cache_only => (String::new(), String::new()),
+            false if setup.buckets == Buckets::CacheOnly => (String::new(), String::new()),
             true => (metadata_table.clone(), metadata_table),
             false => (format!("[origin]\n{origin}"), String::new()),
         };

@@ -142,6 +142,8 @@ ttl_ms = 3600000              # one hour from publication, including downtime
 - **Visibility** – A GET already in progress finishes from the version it opened. Failed uploads leave the previous value in place. Reads never extend expiry. On restart the node checks file metadata and verifies recovered bytes on first use. There is no durability or replication guarantee.
 - **Membership changes** – A new home can miss. If ownership returns to a former home, it can still hold an older value. Prefer keys containing the source version or a content hash. A client that needs a particular ETag can also use `If-Match`.
 
+The node yields after every 128 evictions so S3 reads can continue. New cache-only reads and writes can wait for the eviction to finish. In a [mixed workload with 32 readers](BENCHMARKS.md#s3-reads-during-cache-only-writes), the slowest 4 KiB S3 hit during a 100,000-object eviction took 3.92 ms, down from 22.30 ms before batching. The evicting PUT phase took 0.91 seconds, up from 0.77 seconds. These are medians across five runs.
+
 ## Deployment modes
 
 One binary runs everything. A `[node]` table makes a process a storage node, a `[gateway]` table makes it a gateway, and a config may have both. Run one cluster per availability zone. Across zones, a hit larger than about 20 KB costs more in transfer than the S3 GET it saves.
