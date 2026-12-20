@@ -804,7 +804,7 @@ impl Gateway {
 
     /// The ring named no node that could serve a read, and may name only
     /// nodes that are gone: the gateway asks for the ring elsewhere.
-    fn find_ring(&mut self, now: Time) {
+    pub fn find_ring(&mut self, now: Time) {
         let fetching = self
             .fetching_ring
             .is_some_and(|since| now.0 < since.0 + self.config.node_timeout);

@@ -34,6 +34,13 @@ pub fn object(path: &str) -> Option<(usize, u64)> {
     Some((xxh3_64(path.as_bytes()) as usize % DATA_LEN, size))
 }
 
+/// A contiguous piece of the same pattern for direct uploads and S3 fills.
+pub fn piece(start: usize, offset: u64, remaining: u64) -> &'static [u8] {
+    let at = (start + offset as usize) % DATA_LEN;
+    let len = (remaining as usize).min(DATA_LEN - at).min(1 << 20);
+    &DATA[at..at + len]
+}
+
 /// The object's byte at `offset`.
 pub fn byte(start: usize, offset: u64) -> u8 {
     DATA[(start + offset as usize) % DATA_LEN]
@@ -141,12 +148,9 @@ async fn connection(mut stream: TcpStream, origin: Arc<Origin>) -> io::Result<()
         origin.count(&path, sent);
         let mut offset = first;
         while offset < first + sent {
-            let at = (start + offset as usize) % DATA_LEN;
-            let piece = ((first + sent - offset) as usize)
-                .min(DATA_LEN - at)
-                .min(1 << 20);
-            stream.write_all(&DATA[at..at + piece]).await?;
-            offset += piece as u64;
+            let bytes = piece(start, offset, first + sent - offset);
+            stream.write_all(bytes).await?;
+            offset += bytes.len() as u64;
         }
     }
 }

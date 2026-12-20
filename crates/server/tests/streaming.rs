@@ -29,7 +29,7 @@ async fn a_large_upload_streams_through_to_s3() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_write_s3_refuses_early_gets_s3s_answer() {
     LocalSet::new()
-        .run_until(async {
+        .run_until(tokio::time::timeout(Duration::from_secs(15), async {
             let (port, origin) = start(r#"{ bucket = "bucket" }"#, "").await;
             origin.refuse_writes.set(true);
             let body = object_of(32 << 20, "upload");
@@ -43,16 +43,23 @@ async fn a_write_s3_refuses_early_gets_s3s_answer() {
             request.push_str("\r\n");
             let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             stream.write_all(request.as_bytes()).await.unwrap();
+            // Make the refusal race deterministic. If the gateway forwards
+            // the entire body first, it can keep the connection alive and
+            // read_to_end would wait forever. Peek without consuming the reply.
+            let (prefix, rest) = body.split_at(1 << 20);
+            stream.write_all(prefix).await.unwrap();
+            assert_eq!(stream.peek(&mut [0; 1]).await.unwrap(), 1);
             stream
-                .write_all(&body)
+                .write_all(rest)
                 .await
                 .expect("the gateway takes the whole body");
             let mut response = Vec::new();
             stream.read_to_end(&mut response).await.unwrap();
             let response = String::from_utf8_lossy(&response);
             assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-        })
-        .await;
+        }))
+        .await
+        .expect("the gateway answers before the upload ends and drains the rest");
 }
 
 /// A reader queued behind a first fetch that needs only the first bytes is

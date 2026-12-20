@@ -1,8 +1,9 @@
 //! Accepts S3 clients, authenticates and authorizes each request, and serves
-//! `GetObject` and `HeadObject` through the core. Other operations pass
-//! through a storage node, which signs them for S3.
+//! `GetObject` and `HeadObject` through the core. A storage node signs
+//! other operations for S3. Cache-only buckets route directly to their home.
 
 use crate::admin::{self, Admin, GatewayLoop, Observed};
+use crate::cache_only;
 use crate::clients::{Clients, Credential};
 use crate::config::{Access, Config};
 use crate::disk::Disk;
@@ -33,6 +34,7 @@ use s3_accelerator_core::s3::{Method, ObjectKey, Request, ResponseHead};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
@@ -52,6 +54,7 @@ struct Context {
     clients: Rc<Clients>,
     /// Domains the gateway takes virtual-hosted-style requests for.
     domains: Vec<String>,
+    cache_only: BTreeSet<String>,
 }
 
 /// The largest `DeleteObjects` body the gateway reads: S3 takes at most
@@ -126,6 +129,15 @@ pub async fn run_with(
     stop: impl Future<Output = ()> + 'static,
     leave: impl Future<Output = ()> + 'static,
 ) -> io::Result<()> {
+    // The first concurrent uploads open sockets and staging files. Growing
+    // Linux's shared descriptor table then can stall unrelated S3 reads
+    // for an RCU grace period. Grow it once before serving, leaving no
+    // extra descriptor open. Smaller process limits are fine.
+    if config.cache_only.is_some()
+        && let Some(listener) = listeners.gateway.as_ref().or(listeners.node.as_ref())
+    {
+        let _ = rustix::io::fcntl_dupfd_cloexec(listener, 1023);
+    }
     let config = Arc::new(config);
     let secret: Rc<str> = config.cluster.secret.as_str().into();
     let client_tls = config
@@ -257,6 +269,16 @@ pub async fn run_with(
             let disk = Arc::new(disk);
             disk.start_journal();
             let engine = NodeEngine::new(recovered, origins, peers.clone(), disk, metrics.clone());
+            if let Some(local) = &config.cache_only {
+                let local = local.clone();
+                let directory = Path::new(&node.data_dir).join("cache-only");
+                let storage = tokio::task::spawn_blocking(move || {
+                    cache_only::Storage::open(directory, local)
+                })
+                .await
+                .map_err(io::Error::other)??;
+                engine.borrow_mut().cache_only = Some(Rc::new(storage));
+            }
             admin.recovered(engine.clone());
             let address = &config.addresses()[&id];
             let own = tokio::net::lookup_host(address.as_str())
@@ -589,6 +611,7 @@ async fn serve_loop(start: LoopStart) {
         request_ids: Cell::new(request_ids),
         clients,
         domains,
+        cache_only: config.cache_only_buckets(),
     });
     let stop = stopped_signal(stopped);
     tokio::pin!(stop);
@@ -677,7 +700,7 @@ async fn serve_request(
     // body is read closes the connection.
     let authorized = authenticate(head, context).await.and_then(|client| {
         let head = normalize(head, &context.domains);
-        authorize(&head, &client).map(|()| (head, client))
+        authorize(&head, &client, &context.cache_only).map(|()| (head, client))
     });
     let reusable = match authorized {
         Err(response) => {
@@ -861,7 +884,11 @@ fn need(head: &RequestHead, key: &str) -> Need {
 
 /// Whether the client's grants cover what the request does, and a copy's
 /// source.
-fn authorize(head: &RequestHead, client: &Credential) -> Result<(), Response> {
+fn authorize(
+    head: &RequestHead,
+    client: &Credential,
+    cache_only: &BTreeSet<String>,
+) -> Result<(), Response> {
     let (bucket, key) = split_path(&head.path);
     let allowed = match need(head, &key) {
         Need::Invalid(reason) => return Err(error(400, "InvalidArgument", reason)),
@@ -878,6 +905,13 @@ fn authorize(head: &RequestHead, client: &Credential) -> Result<(), Response> {
         let (source_bucket, source_key) = copy_source(source);
         if !client.may(Access::Read, &source_bucket, &source_key) {
             return Err(error(403, "AccessDenied", "Access Denied"));
+        }
+        if cache_only.contains(&source_bucket) {
+            return Err(error(
+                501,
+                "NotImplemented",
+                "cannot copy a cache-only object",
+            ));
         }
     }
     Ok(())
@@ -896,6 +930,20 @@ async fn handle(
     let is_digest = payload_hash.len() == 64 && payload_hash.bytes().all(|b| b.is_ascii_hexdigit());
     let digest = is_digest.then(|| payload_hash.to_ascii_lowercase());
     let (bucket, key) = split_path(&head.path);
+    let local = !context.cache_only.is_empty() && context.cache_only.contains(&bucket);
+    if local && !cache_only::supported(head, &key, len) {
+        let response = error(501, "NotImplemented", "unsupported cache-only operation");
+        connection
+            .write_response(&response, len == 0 && head.keep_alive)
+            .await?;
+        return Ok(len == 0);
+    }
+    if local && len == 0 && digest.as_deref().is_some_and(|d| d != sigv4::EMPTY_SHA256) {
+        connection
+            .write_response(&hash_mismatch(), head.keep_alive)
+            .await?;
+        return Ok(true);
+    }
     let purges = head
         .query
         .split('&')
@@ -909,7 +957,8 @@ async fn handle(
         let key = ObjectKey { bucket, key };
         return purge(connection, head, key, context).await;
     }
-    if len == 0
+    if !local
+        && len == 0
         && let Some(request) = cacheable(head, &bucket, &key)
     {
         if digest
@@ -948,6 +997,7 @@ async fn handle(
         len,
         bucket: &bucket,
         key: &key,
+        local,
     };
     pass(connection, request, context).await
 }
@@ -1023,7 +1073,7 @@ async fn purge(
 }
 
 /// The core's request, if the core serves this one.
-fn cacheable(head: &RequestHead, bucket: &str, key: &str) -> Option<Request> {
+pub(crate) fn cacheable(head: &RequestHead, bucket: &str, key: &str) -> Option<Request> {
     let method = match head.method.as_str() {
         "GET" => Method::Get,
         "HEAD" => Method::Head,
@@ -1280,6 +1330,27 @@ fn answer(head: &ResponseHead, method: Method, presenting: &Presenting) -> Respo
     }
 }
 
+/// Cache-only reads travel as one exchange, even for large bodies.
+pub(crate) fn local_response(head: &ResponseHead, request: &RequestHead) -> Response {
+    let Some(overrides) = overrides(&request.query) else {
+        return error(400, "InvalidArgument", "invalid response override");
+    };
+    let presenting = Presenting {
+        overrides,
+        checksums: request
+            .header("x-amz-checksum-mode")
+            .is_some_and(|v| v.eq_ignore_ascii_case("enabled")),
+    };
+    // HEAD and streamed GETs both carry the selected length. Only a failed
+    // GET needs an error body in memory.
+    let method = if request.method == "GET" && head.status >= 400 {
+        Method::Get
+    } else {
+        Method::Head
+    };
+    answer(head, method, &presenting)
+}
+
 /// Query parameters that set a header of a read's response, and the
 /// header each sets.
 const OVERRIDES: [(&str, &str); 6] = [
@@ -1350,9 +1421,10 @@ struct Passing<'a> {
     len: u64,
     bucket: &'a str,
     key: &'a str,
+    local: bool,
 }
 
-/// Passes a request to S3 through a storage node, and S3's answer back.
+/// Relays a request through a storage node. Cache-only requests stop there.
 /// An object's request goes through its home, and a bucket's through a
 /// node chosen by the bucket. The body streams to the node as it arrives,
 /// except a `DeleteObjects` list, which the gateway reads to learn the keys
@@ -1423,7 +1495,7 @@ async fn pass(
         }
         false => None,
     };
-    let forward = NodeRequest::Forward(protocol::Forward {
+    let forward = protocol::Forward {
         method: head.method.clone(),
         path: head.path.clone(),
         query: head.query.clone(),
@@ -1435,14 +1507,26 @@ async fn pass(
             .collect(),
         payload_hash: request.payload_hash.to_string(),
         len: request.len,
-    });
+    };
+    let forward = if request.local {
+        NodeRequest::CacheOnly(forward)
+    } else {
+        NodeRequest::Forward(forward)
+    };
     let target = ObjectKey {
         bucket: request.bucket.to_string(),
         key: request.key.to_string(),
     };
     let peers = GatewayEngine::peers(&context.gateway);
     let mut opened = None;
-    for node in GatewayEngine::pass_candidates(&context.gateway, &target) {
+    let candidates = if request.local {
+        GatewayEngine::home(&context.gateway, &target)
+            .into_iter()
+            .collect()
+    } else {
+        GatewayEngine::pass_candidates(&context.gateway, &target)
+    };
+    for node in candidates {
         match peers
             .send_head(node, &forward, request.len, connection.request_id())
             .await
@@ -1464,6 +1548,9 @@ async fn pass(
         }
     }
     let Some((node, mut to_node, route)) = opened else {
+        if request.local {
+            GatewayEngine::refresh(&context.gateway);
+        }
         let response = error(503, "ServiceUnavailable", "no storage node answered");
         connection.write_response(&response, false).await?;
         return Ok(listed.is_some());
@@ -1539,7 +1626,7 @@ async fn pass(
             return Ok(false);
         }
     };
-    if status < 300 {
+    if status < 300 && !request.local {
         match listed {
             Some((_, named)) => {
                 let keys = named
@@ -1761,7 +1848,7 @@ fn reason_message(status: u16) -> &'static str {
     }
 }
 
-fn error(status: u16, code: &str, message: &str) -> Response {
+pub(crate) fn error(status: u16, code: &str, message: &str) -> Response {
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message></Error>"
     );

@@ -331,6 +331,23 @@ impl GatewayEngine {
         writes
     }
 
+    /// No other node can answer for a failed cache-only home, but another
+    /// node may know a new ring. Reuse the core's single-flight discovery.
+    pub fn refresh(engine: &SharedGateway) {
+        let work = {
+            let mut this = engine.borrow_mut();
+            let now = this.now();
+            this.gateway.find_ring(now);
+            this.pump()
+        };
+        start(engine, work);
+    }
+
+    /// Direct values exist only at their home, even when it is suspected.
+    pub fn home(engine: &SharedGateway, key: &ObjectKey) -> Option<NodeId> {
+        s3_accelerator_core::cache_only::home(engine.borrow().gateway.ring(), key)
+    }
+
     /// The nodes to pass a request for `target` through to S3, best first.
     pub fn pass_candidates(engine: &SharedGateway, target: &ObjectKey) -> Vec<NodeId> {
         engine.borrow().gateway.pass_candidates(target)

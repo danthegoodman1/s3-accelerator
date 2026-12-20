@@ -2,13 +2,14 @@
 
 A per-zone NVMe read cache for S3 that replicates hot objects and stays warm when the cluster resizes.
 
-Clients keep their S3 SDKs and point them at the cache. S3 stays the source of truth.
+Clients keep their S3 SDKs and point them at the cache. S3 stays the source of truth for S3-backed buckets. With [cache-only buckets](#cache-only-buckets), applications can also read and write disposable values directly, even without an S3 origin.
 
 ## Contents
 
 - [What sets it apart](#what-sets-it-apart)
 - [Performance](#performance)
 - [Quick start](#quick-start)
+- [Cache-only buckets](#cache-only-buckets)
 - [Deployment modes](#deployment-modes)
 - [How it works](#how-it-works)
   - [Partitioning](#partitioning)
@@ -37,6 +38,10 @@ One EC2 storage node served **74.4 Gb/s** of warm 256 MiB objects on a 75 Gb/s l
 With a [10 µs CPU idle latency request](BENCHMARKS.md#cpu-idle-latency) on both hosts, 16 connections served **42,446 reads/s at 0.451 ms p99** for 4 KiB ranges. With large downloads sharing the connections, range p99 was 2.431 ms.
 
 See the [EC2 results and setup](BENCHMARKS.md#warm-reads-on-ec2), [local hits](BENCHMARKS.md#local-time-to-first-byte) and [core planning and recovery costs](BENCHMARKS.md#bounded-planning-and-recovery). The EC2 measurements cover one pair of hosts with plaintext connections. Host placement and network load can change latency.
+
+On one local machine, [cache-only buckets](BENCHMARKS.md#cache-only-buckets) accepted **5.13 GiB/s of PUTs** and served **29.13 GiB/s from the page cache** or **6.09 GiB/s from NVMe**. These are medians of three loopback runs with 32 clients and 64 MiB objects. Each run uploaded 4 GiB. A PUT acknowledges publication without waiting for a disk sync.
+
+In the [S3-only checks](BENCHMARKS.md#s3-only-checks-after-batching), median warm throughput changed by less than 1%. Repeated starts with an empty cache showed about 10% lower median fill throughput. We saw no slowdown in later rounds on running servers or with six seconds between starts.
 
 <details>
 <summary>Earlier 192-member scale test against S3</summary>
@@ -92,6 +97,55 @@ curl -s 127.0.0.1:9090/metrics | grep s3accel_node_block_reads_total
 
 `scripts/cluster start 3` runs a gateway and three nodes as separate processes. Add `--tls` for TLS everywhere, or `--metadata` for the reference metadata service. `scripts/cluster stop` stops them.
 
+## Cache-only buckets
+
+Use a cache-only bucket for values you can fetch elsewhere or compute again. A miss returns `404 NoSuchKey`. Your application can populate the value with a single PUT at any time. A successful PUT makes a complete value visible. **Every value can disappear**, including after a successful write.
+
+[The standalone example](config/cache-only.toml) runs a node and gateway on loopback, with a 4 GiB cache and a preconfigured bucket named `scratch`. It needs no S3 service or AWS account. Start it on an unused port 9000.
+
+```console
+cargo run --release -p s3-accelerator -- config/cache-only.toml
+```
+
+In another terminal, use the example's local credentials to upload a file and read the first 64 bytes.
+
+```bash
+export AWS_ACCESS_KEY_ID=local-identity AWS_SECRET_ACCESS_KEY=local-credential AWS_REGION=us-east-1
+unset AWS_SESSION_TOKEN
+endpoint=http://127.0.0.1:9000
+aws --endpoint-url "$endpoint" s3api put-object --bucket scratch --key example --body Cargo.toml --checksum-algorithm CRC32
+aws --endpoint-url "$endpoint" s3api head-object --bucket scratch --key example
+part=$(mktemp)
+aws --endpoint-url "$endpoint" s3api get-object --bucket scratch --key example --range bytes=0-63 "$part"
+cat "$part"
+rm "$part"
+aws --endpoint-url "$endpoint" s3api delete-object --bucket scratch --key example
+```
+
+Use single-request `PutObject` with a known length. Select CRC32 if your client adds a checksum. High-level transfer helpers may switch to multipart uploads, which these buckets reject. GET and HEAD support a single byte range and strong ETag conditions. DELETE is idempotent. Listing, copying, conditional writes, encryption options and bucket management return 501.
+
+### Mixing bucket types
+
+Add the same cache-only bucket names to every gateway and storage node. Upgrade all processes before enabling the bucket. Existing S3 buckets keep their origin, storage budget and admission policy. An explicit cache-only name takes precedence over the default origin. Leave that name out of `[origins]` and `[cache.buckets]`. Client grants still apply.
+
+```toml
+[cache_only]
+capacity_bytes = 68719476736  # 64 GiB per node, shared by the buckets below
+max_objects = 100000          # includes empty values
+
+[cache_only.buckets.builds]   # no expiration
+
+[cache_only.buckets.scratch]
+ttl_ms = 3600000              # one hour from publication, including downtime
+```
+
+- **Placement and eviction** – One node holds the entire value, regardless of size. It evicts the least recently used whole values when either limit is reached. A value larger than the byte budget gets 413. Competing uploads can get 503.
+- **Disk space** – The payload budget is separate from the S3 slab. Leave room for up to another payload budget of staged uploads, metadata, filesystem overhead and old versions still open by readers. Shared hardware can still see contention for CPU, disk and network bandwidth.
+- **Visibility** – A GET already in progress finishes from the version it opened. Failed uploads leave the previous value in place. Reads never extend expiry. On restart the node checks file metadata and verifies recovered bytes on first use. There is no durability or replication guarantee.
+- **Membership changes** – A new home can miss. If ownership returns to a former home, it can still hold an older value. Prefer keys containing the source version or a content hash. A client that needs a particular ETag can also use `If-Match`.
+
+The node yields after every 128 evictions so S3 reads can continue. New cache-only reads and writes can wait for the eviction to finish. In a [mixed workload with 32 readers](BENCHMARKS.md#s3-reads-during-cache-only-writes), the slowest 4 KiB S3 hit during a 100,000-object eviction took 3.92 ms, down from 22.30 ms before batching. The evicting PUT phase took 0.91 seconds, up from 0.77 seconds. These are medians across five runs.
+
 ## Deployment modes
 
 One binary runs everything. A `[node]` table makes a process a storage node, a `[gateway]` table makes it a gateway, and a config may have both. Run one cluster per availability zone. Across zones, a hit larger than about 20 KB costs more in transfer than the S3 GET it saves.
@@ -122,7 +176,7 @@ flowchart LR
 
 ## How it works
 
-A gateway checks the request's signature, finds the object's metadata, and asks each byte range's owner for it. An owner serves the blocks it holds and fetches the rest from S3, merging concurrent misses into one fetch. Writes and every other operation pass through a storage node to S3.
+For S3-backed buckets, a gateway checks the request's signature, finds the object's metadata, and asks each byte range's owner for it. An owner serves the blocks it holds and fetches the rest from S3, merging concurrent misses into one fetch. Writes and every other operation pass through a storage node to S3.
 
 ```mermaid
 sequenceDiagram
@@ -346,7 +400,7 @@ Events keep metadata fresh. Set a long `ttl_ms`, such as an hour, to cover a mis
 - **Grow:** start a node that names any running node. It joins by gossip.
 - **Shrink:** send the node `SIGUSR1`. It hands off its blocks, then exits.
 - **Restart:** send `SIGTERM`. A node back within the down grace period keeps its place and its disk.
-- **Purge:** `POST /bucket/key?x-accel-purge` erases an object from every node.
+- **Purge:** For S3-backed buckets, `POST /bucket/key?x-accel-purge` erases an object from every node.
 
 ### Monitoring
 

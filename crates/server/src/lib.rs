@@ -3,6 +3,7 @@
 //! runs either or both.
 
 pub mod admin;
+mod cache_only;
 pub mod clients;
 pub mod config;
 pub mod disk;

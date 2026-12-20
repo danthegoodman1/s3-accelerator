@@ -1,0 +1,29 @@
+# A local, disposable object cache with no S3 origin. Use different secrets
+# and a separate directory on each storage node in production.
+[[clients]]
+access_key_id = "local-identity"
+secret_access_key = "local-credential"
+grants = [{ bucket = "scratch" }]
+
+[cache_only]
+capacity_bytes = 4294967296
+[cache_only.buckets.scratch]
+# ttl_ms = 3600000
+
+# The node also initializes its S3 slab and membership journal.
+[cache]
+extents = 1
+
+[cluster]
+secret = "local-cluster-secret"
+nodes = [{ id = 0, address = "127.0.0.1:9100" }]
+
+[gateway]
+listen = "127.0.0.1:9000"
+
+[node]
+id = 0
+data_dir = "target/cache-only"
+
+[admin]
+listen = "127.0.0.1:9090"

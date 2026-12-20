@@ -44,6 +44,14 @@ jobs:
           CONFORMANCE_ENDPOINT=http://127.0.0.1:9000 cargo test -p s3-accelerator-conformance -- --ignored
           kill -TERM "$server"
           wait "$server"
+      - name: Direct object operations without an S3 origin
+        run: |
+          target/debug/s3-accelerator config/cache-only.toml &
+          server=$!
+          trap 'kill -TERM "$server" && wait "$server"' EXIT
+          for _ in $(seq 60); do curl -fsS http://127.0.0.1:9090/readyz && break; sleep 0.5; done
+          CONFORMANCE_ENDPOINT=http://127.0.0.1:9000 CONFORMANCE_CACHE_ONLY_BUCKET=scratch \
+            cargo test -p s3-accelerator-conformance --test api direct_object_round_trip -- --ignored
       - name: Conformance through a multi-process cluster, with origins from the metadata service
         run: |
           scripts/cluster start 3 --metadata
